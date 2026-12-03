@@ -669,7 +669,7 @@ non-finite values as `n/a`.
 `ghosalquant.metrics` also provides a small go/no-go checklist for deciding whether a change is worth promoting.
 A `GateSpec` names a metric, a comparator, and a threshold; both sides may be literals or a `MetricRef` naming metric
 keys (the first present one wins), `offset` requires a margin over the threshold, and `magnitude` compares absolute
-values, which is how drawdowns are compared.
+values, which is how drawdowns are compared. A metric that is `None` fails its gates, and one that is missing raises.
 
 ```python
 from ghosalquant.metrics import GateSpec, MetricRef, evaluate_gates, with_winner_concentration

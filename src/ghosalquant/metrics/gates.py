@@ -47,8 +47,8 @@ class GateSpec:
 class GateCheck:
     name: str
     passed: bool
-    actual: float
-    threshold: float
+    actual: float | None
+    threshold: float | None
     comparator: str
     message: str
 
@@ -72,25 +72,27 @@ class GateEvaluation:
         for check in self.checks:
             lines.append(
                 f"  [{'ok' if check.passed else 'XX'}] {check.name}: "
-                f"{check.actual:.4f} {check.comparator} {check.threshold:.4f}"
+                f"{_shown(check.actual)} {check.comparator} {_shown(check.threshold)}"
                 + (f" — {check.message}" if check.message and not check.passed else "")
             )
         return "\n".join(lines)
 
 
 def evaluate_gates(metrics: Mapping[str, Any], spec: Sequence[GateSpec]) -> GateEvaluation:
-    """Evaluate every gate in ``spec`` against ``metrics``."""
+    """Evaluate every gate in ``spec`` against ``metrics``. A metric that is ``None`` fails its gates."""
     checks: list[GateCheck] = []
     for gate in spec:
         actual = _resolve(metrics, gate.actual)
         threshold = _resolve(metrics, gate.threshold)
-        if gate.magnitude:
+        measured = actual is not None and threshold is not None
+        if measured and gate.magnitude:
             actual, threshold = abs(actual), abs(threshold)
-        threshold += gate.offset
+        if threshold is not None:
+            threshold += gate.offset
         checks.append(
             GateCheck(
                 name=gate.name,
-                passed=COMPARATORS[gate.comparator](actual, threshold),
+                passed=measured and COMPARATORS[gate.comparator](actual, threshold),
                 actual=actual,
                 threshold=threshold,
                 comparator=gate.comparator,
@@ -134,10 +136,14 @@ def with_winner_concentration(metrics: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _resolve(metrics: Mapping[str, Any], value: "MetricRef | float") -> float:
+def _shown(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
+
+
+def _resolve(metrics: Mapping[str, Any], value: "MetricRef | float") -> float | None:
     if isinstance(value, MetricRef):
         resolved = _maybe(metrics, *value.keys)
-        if resolved is None:
+        if resolved is None and not any(key in metrics for key in value.keys):
             raise KeyError(f"missing metric; expected one of {value.keys}")
         return resolved
     return float(value)

@@ -186,6 +186,23 @@ def test_all_comparators():
         assert evaluate_gates(metrics, spec).passed is expected
 
 
+def test_a_metric_that_has_no_value_fails_its_gate():
+    evaluation = evaluate_gates({"sharpe_ratio": None}, [GateSpec("sharpe", MetricRef("sharpe_ratio"), ">=", 1.0)])
+
+    assert not evaluation.passed
+    assert "sharpe: n/a >= 1.0000" in str(evaluation)
+
+
+def test_a_gate_against_a_metric_that_has_no_value_fails():
+    evaluation = evaluate_gates(
+        {"pnl": 5.0, "benchmark": None},
+        [GateSpec("beats", MetricRef("pnl"), "<", MetricRef("benchmark"), magnitude=True)],
+    )
+
+    assert not evaluation.passed
+    assert evaluation.failures[0].threshold is None
+
+
 def test_unknown_comparator_and_missing_metric_are_errors():
     with pytest.raises(ValueError):
         GateSpec("x", MetricRef("x"), "!=", 1.0)
