@@ -659,11 +659,15 @@ Sortino, Calmar, annualised return, return and downside volatility, and max draw
 `EquityPoint` or a `pandas.DataFrame`, and the curve does not have to be evenly spaced: periods per year are inferred
 from elapsed time, so an event-driven curve annualises correctly. `risk_free_rate` is annual. Ratios that are not
 meaningful for the path (a flat curve, a single point, no losing period) come back as `None` rather than an
-artificial infinity.
+artificial infinity. `deposits`, as `(time, amount)` with withdrawals negative, keeps money paid into the account
+from counting as a return.
 
 `calculate_kpms(portfolio)` calls it, so every backtest reports these alongside win rate and PnL. Also available:
 `max_drawdown(equity)` over any iterable of values and `format_metric(value, fmt)`, which renders `None` and
 non-finite values as `n/a`.
+
+`markouts(fills, marks, horizons)` reports what fills were worth each horizon later, in basis points of notional and
+positive in our favour. A horizon of zero is the edge at the fill. `contracts` supplies the multipliers.
 
 ### 7.4 Performance Gates
 `ghosalquant.metrics` also provides a small go/no-go checklist for deciding whether a change is worth promoting.
