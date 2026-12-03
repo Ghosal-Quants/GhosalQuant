@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -8,8 +8,11 @@ import pytest
 
 from ghosalquant import Strategy
 from ghosalquant.backtester import Backtester, DataFrameBacktester
+from ghosalquant.brokerage import SimBroker
 from ghosalquant.core import metadata_keys
-from ghosalquant.core.types import Fill, Signal, SignalType
+from ghosalquant.core.types import BookLevel, Fill, OrderBook, PublicTrade, Signal, SignalType
+from ghosalquant.data_layer.list_datasource import ListDataSource
+from ghosalquant.execution.strategy_base import OrderBookStrategy
 from ghosalquant.portfolio.basic_portfolio import BasicPortfolio
 from ghosalquant.util.config import BrokerConfig, Config, ConfigError, SimBrokerConfig
 
@@ -169,3 +172,34 @@ def test_kpms_count_a_held_position_and_its_fill():
     assert kpms.total_trades == 0
     assert (kpms.open_positions, kpms.fills) == (1, 1)
     assert "Open Positions: 1" in str(kpms)
+
+
+# ----- Order books and prints ----- #
+
+class SeePrints(OrderBookStrategy):
+    def on_start(self) -> None:
+        self.seen: list[tuple[datetime, float]] = []
+        self.latest: datetime | None = None
+
+    def on_end(self) -> None:
+        pass
+
+    def on_order_book(self, book, context=None):
+        self.latest = book.time_stamp
+
+    def on_public_trade(self, trade, context=None):
+        self.seen.append((self.latest, trade.price))
+
+
+def test_a_backtest_keeps_a_late_print_from_the_strategy_until_it_was_reported():
+    start = datetime(2024, 1, 2, 14, 30)
+    books = [
+        OrderBook(start + timedelta(seconds=second), "X", (BookLevel(99.0, 1.0),), (BookLevel(101.0, 1.0),))
+        for second in (0, 10, 20)
+    ]
+    late = PublicTrade(start + timedelta(seconds=5), "X", 100.0, 1.0, observed_at=start + timedelta(seconds=15))
+    strategy = SeePrints()
+
+    Backtester(strategy=strategy, data_src=ListDataSource([books[0], late, *books[1:]]), broker=SimBroker()).run()
+
+    assert strategy.seen == [(books[1].time_stamp, 100.0)]

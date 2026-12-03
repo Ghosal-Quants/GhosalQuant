@@ -166,6 +166,9 @@ A `DataSource` yields `MarketEvent`s: `Bar`s, `OrderBook`s, and `PublicTrade`s i
 
 The `RiskContext` and `StrategyContext` are built lazily and rebuilt after each order an event sends.
 
+A print can be reported late, its `observed_at` after its `time_stamp`. With `replay_observed_at=True`, which
+`Backtester` sets, the broker sees it at the time it traded, and the marks and the strategy once it was reported.
+
 ## 2 Core types
 The primary types used throughout the system are defined in `ghosalquant.core.types`. The ones a strategy works
 with (`Bar`, `OrderBook`, `BookLevel`, `PublicTrade`, `Signal`, `SignalType`, `Liquidity`, `Order`, `Fill`, `Trade`,

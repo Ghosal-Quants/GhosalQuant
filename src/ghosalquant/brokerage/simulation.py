@@ -86,6 +86,9 @@ class SimulatedBroker(Broker):
     def on_public_trade(self, trade: PublicTrade) -> None:
         self._handle(trade)
 
+    def on_time(self, now: datetime) -> None:
+        self._now = now
+
     def _handle(self, event: MarketEvent) -> MarketEvent:
         self._has_market_data = True
         self._now = event.time_stamp
