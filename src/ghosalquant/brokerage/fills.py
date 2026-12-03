@@ -244,10 +244,12 @@ class QueueAwareFill:
         book = context.book
         if resting.liquidity is Liquidity.MAKER and self.model_queue_position:
             resting.queue_ahead_quantity = _displayed_at(book, resting.side, resting.limit_price)
-        if book is not None and book.time_stamp >= resting.eligible_at:
-            return self._against_book(resting, self.adjusted(book), aggressor=True)
+        if book is not None:
+            book = self.adjusted(book)
+            if book.time_stamp >= resting.eligible_at:
+                return self._against_book(resting, book, aggressor=True)
         # No quote since the order reached the venue (its latency after the decision), so wait for the next one.
-        resting.sweep_pending = resting.liquidity is Liquidity.TAKER
+        resting.sweep_pending = resting.liquidity is Liquidity.TAKER or _crosses(resting, book)
         return ()
 
     def rests(self, resting: RestingOrder) -> bool:
@@ -328,7 +330,7 @@ class QueueAwareFill:
         return planned
 
     def _against_print(self, resting: RestingOrder, trade: PublicTrade) -> Sequence[PlannedFill]:
-        if resting.liquidity is Liquidity.TAKER or trade.time_stamp < resting.submitted_at:
+        if resting.sweep_pending or resting.liquidity is Liquidity.TAKER or trade.time_stamp < resting.submitted_at:
             return ()
         limit = resting.limit_price
         buying = resting.side is SignalType.BUY
@@ -431,6 +433,13 @@ def _reaches_limit(resting: RestingOrder, price: float) -> bool:
     if resting.side is SignalType.BUY:
         return price <= resting.limit_price
     return price >= resting.limit_price
+
+
+def _crosses(resting: RestingOrder, book: OrderBook | None) -> bool:
+    if book is None or resting.limit_price is None:
+        return False
+    best = book.best_ask if resting.side is SignalType.BUY else book.best_bid
+    return best is not None and _reaches_limit(resting, best.price)
 
 
 def _displayed_at(book: OrderBook | None, side: SignalType, price: float | None) -> float:
