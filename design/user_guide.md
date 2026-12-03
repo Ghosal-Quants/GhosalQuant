@@ -337,7 +337,10 @@ Replay it as a data source:
 
 ```python
 replay = RecordedDataSource("recordings/2026-03-02", symbols=["AAPL"])
-await ExecutionSystem(replay, strategy, portfolio=portfolio, risk_manager=risk, broker=OrderBookSimBroker(...)).run()
+await ExecutionSystem(
+    replay, strategy, portfolio=portfolio, risk_manager=risk, broker=OrderBookSimBroker(...),
+    replay_observed_at=True,   # show the strategy a late print once it was reported
+).run()
 ```
 
 `kinds`, `symbols`, `start` and `end` narrow a replay. The repeated books that were compressed away are replayed
