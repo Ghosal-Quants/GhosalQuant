@@ -190,14 +190,25 @@ class OrderBookRecorder(StreamRecorder):
 
     Writing every repeat of a polled book wastes space; writing only the changes loses the fact
     that it stood still. Both are kept: the repeats after a record extend its observation
-    interval, which the next record carries forward.
+    interval, which the next record carries forward. A silence longer than ``max_gap_seconds``
+    ends the interval.
     """
 
     stream_name = "order_book_events"
     checkpoint_version = 1
 
-    def __init__(self, output_dir: str | Path, *, depth: int | None = None, **options: Any) -> None:
+    def __init__(
+        self,
+        output_dir: str | Path,
+        *,
+        depth: int | None = None,
+        max_gap_seconds: float | None = None,
+        **options: Any,
+    ) -> None:
+        if max_gap_seconds is not None and max_gap_seconds <= 0:
+            raise ValueError("max_gap_seconds must be > 0 when set")
         self.depth = depth
+        self.max_gap_seconds = max_gap_seconds
         self._checksum_by_symbol: dict[str, str] = {}
         self._interval_by_symbol: dict[str, dict[str, Any]] = {}
         self._latest_by_symbol: dict[str, dict[str, Any]] = {}
@@ -209,7 +220,9 @@ class OrderBookRecorder(StreamRecorder):
         checksum = order_book_checksum(book, depth=self.depth)
         prior = self._checksum_by_symbol.get(book.symbol)
         changed = prior != checksum
-        if not changed and book.symbol in self._seen_in_session:
+        resumed = book.symbol not in self._seen_in_session
+        gapped = self._gapped(book.symbol, seen_at)
+        if not changed and not resumed and not gapped:
             self._extend_interval(book.symbol, seen_at)
             self.save_state()
             return RecordedBook(changed=False, checksum=checksum)
@@ -219,7 +232,10 @@ class OrderBookRecorder(StreamRecorder):
         row["recording_session_id"] = self.recording_session_id
         row["snapshot_state_changed"] = changed
         row["snapshot_reason"] = (
-            "first_seen" if prior is None else "changed" if changed else "session_start"
+            "first_seen" if prior is None
+            else "changed" if changed
+            else "session_start" if resumed
+            else "after_gap"
         )
         if previous_interval is not None:
             row["previous_snapshot_interval"] = dict(previous_interval)
@@ -234,6 +250,13 @@ class OrderBookRecorder(StreamRecorder):
         # fsyncing it per record costs more than replaying a second of stream on the next open.
         self.save_state()
         return RecordedBook(changed=changed, checksum=checksum, event_index=event_index)
+
+    def _gapped(self, symbol: str, observed_at: datetime) -> bool:
+        interval = self._interval_by_symbol.get(symbol)
+        last = None if interval is None else _parse_utc(interval.get(INTERVAL_LAST_COLUMN))
+        if self.max_gap_seconds is None or last is None:
+            return False
+        return (observed_at - last).total_seconds() > self.max_gap_seconds
 
     def _extend_interval(self, symbol: str, observed_at: datetime) -> None:
         interval = self._interval_by_symbol.get(symbol)
@@ -404,6 +427,7 @@ class MarketEventRecorder:
         output_dir: str | Path,
         *,
         depth: int | None = None,
+        max_gap_seconds: float | None = None,
         max_tracked_trade_ids: int = DEFAULT_MAX_TRACKED_TRADE_IDS,
         recording_session_id: str | None = None,
         **options: Any,
@@ -411,6 +435,7 @@ class MarketEventRecorder:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.depth = depth
+        self.max_gap_seconds = max_gap_seconds
         self.max_tracked_trade_ids = max_tracked_trade_ids
         self.recording_session_id = (
             str(recording_session_id) if recording_session_id is not None else uuid4().hex
@@ -443,7 +468,10 @@ class MarketEventRecorder:
     @property
     def order_books(self) -> OrderBookRecorder:
         return self._recorder(
-            ORDER_BOOK_KIND, lambda shared: OrderBookRecorder(self.output_dir, depth=self.depth, **shared)
+            ORDER_BOOK_KIND,
+            lambda shared: OrderBookRecorder(
+                self.output_dir, depth=self.depth, max_gap_seconds=self.max_gap_seconds, **shared
+            ),
         )
 
     @property
