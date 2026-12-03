@@ -2,8 +2,11 @@ from dataclasses import dataclass, asdict, field, replace as _dataclass_replace
 from datetime import datetime
 from enum import Enum
 from typing import Any, Union
+import math
 
 from . import metadata_keys
+
+_set_field = object.__setattr__
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,15 +84,19 @@ class OrderBook:
     def __post_init__(self) -> None:
         bids = tuple(self.bids)
         asks = tuple(self.asks)
-        object.__setattr__(self, "bids", bids)
-        object.__setattr__(self, "asks", asks)
+        _set_field(self, "bids", bids)
+        _set_field(self, "asks", asks)
 
-        for previous, current in zip(bids, bids[1:]):
-            if current.price > previous.price:
+        price = math.inf
+        for level in bids:
+            if level.price > price:
                 raise ValueError("OrderBook bids must be ordered best first (descending price)")
-        for previous, current in zip(asks, asks[1:]):
-            if current.price < previous.price:
+            price = level.price
+        price = -math.inf
+        for level in asks:
+            if level.price < price:
                 raise ValueError("OrderBook asks must be ordered best first (ascending price)")
+            price = level.price
 
         best_bid = bids[0] if bids else None
         best_ask = asks[0] if asks else None
@@ -97,13 +104,13 @@ class OrderBook:
         mid_price = None if best_bid is None or best_ask is None else (best_bid.price + best_ask.price) / 2.0
         spread_bps = None if not mid_price or spread is None else spread / mid_price * 10_000.0
 
-        object.__setattr__(self, "best_bid", best_bid)
-        object.__setattr__(self, "best_ask", best_ask)
-        object.__setattr__(self, "spread", spread)
-        object.__setattr__(self, "mid_price", mid_price)
-        object.__setattr__(self, "spread_bps", spread_bps)
-        object.__setattr__(self, "bid_quantity", float(sum(level.quantity for level in bids)))
-        object.__setattr__(self, "ask_quantity", float(sum(level.quantity for level in asks)))
+        _set_field(self, "best_bid", best_bid)
+        _set_field(self, "best_ask", best_ask)
+        _set_field(self, "spread", spread)
+        _set_field(self, "mid_price", mid_price)
+        _set_field(self, "spread_bps", spread_bps)
+        _set_field(self, "bid_quantity", float(sum([level.quantity for level in bids])))
+        _set_field(self, "ask_quantity", float(sum([level.quantity for level in asks])))
 
     def is_two_sided(self) -> bool:
         return self.best_bid is not None and self.best_ask is not None
@@ -133,7 +140,9 @@ class OrderBook:
             return _dataclass_replace(self, **changes)
         book = object.__new__(type(self))
         for name in self.__dataclass_fields__:
-            object.__setattr__(book, name, changes[name] if name in changes else getattr(self, name))
+            _set_field(book, name, getattr(self, name))
+        for name, value in changes.items():
+            _set_field(book, name, value)
         return book
 
     def __str__(self) -> str:
