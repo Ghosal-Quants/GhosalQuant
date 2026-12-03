@@ -128,7 +128,7 @@ class PortfolioValuationEngine:
         self._position_symbols: tuple[str, ...] = ()
         self._market_version = 0
         self._symbol_market_version: dict[str, int] = {}
-        self._depth_cache: dict[tuple, tuple[tuple[BookLevel, ...], float]] = {}
+        self._depth_cache: dict[str, tuple[tuple, tuple[tuple[BookLevel, ...], float]]] = {}
         self._value_cache: dict[str, tuple[tuple, SymbolValuation]] = {}
         self._risk_cache: dict[str, tuple[tuple, _RiskValue | None]] = {}
         self._risk_dirty: set[str] = set()
@@ -295,9 +295,7 @@ class PortfolioValuationEngine:
             self._risk_dirty.update(symbol for symbol, deadline in self._risk_deadline.items() if time_stamp > deadline)
 
         changed = False
-        for symbol in self._position_symbols:
-            if symbol not in self._risk_dirty and symbol in self._risk_cache:
-                continue
+        for symbol in self._risk_dirty.intersection(self._ladders):
             seen = self._book_time(symbol)
             stale = self._is_stale(symbol, time_stamp, seen)
             own_signature = own_signatures.get(symbol, ())
@@ -310,7 +308,8 @@ class PortfolioValuationEngine:
                 self._risk_deadline.pop(symbol, None)
             changed = True
         self._risk_dirty.clear()
-        self._next_risk_deadline = min(self._risk_deadline.values(), default=None)
+        if changed:
+            self._next_risk_deadline = min(self._risk_deadline.values(), default=None)
 
         cash = float(portfolio.cash_balance)
         if changed or self._last_risk_equity is None or cash != self._risk_cash:
@@ -388,11 +387,11 @@ class PortfolioValuationEngine:
     def _external_depth(self, symbol: str, own_bids: Mapping, own_signature: tuple) -> tuple[tuple[BookLevel, ...], float]:
         book = self._executable_books.get(symbol)
         bids = () if book is None else book.bids
-        key = (symbol, bids, own_signature)
-        depth = self._depth_cache.get(key)
-        if depth is None:
-            depth = self._depth_cache[key] = _external_bids(symbol, bids, own_bids, self.lot_size)
-        return depth
+        key = (bids, own_signature)
+        cached = self._depth_cache.get(symbol)
+        if cached is None or cached[0] != key:
+            cached = self._depth_cache[symbol] = (key, _external_bids(symbol, bids, own_bids, self.lot_size))
+        return cached[1]
 
     def _risk_value(self, symbol: str, ladder: LotLadder, own_bids: Mapping, own_signature: tuple) -> _RiskValue:
         external, removed = self._external_depth(symbol, own_bids, own_signature)

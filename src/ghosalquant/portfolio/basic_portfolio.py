@@ -87,7 +87,7 @@ class BasicPortfolio(Portfolio):
             self._applied_execution_ids.add(fill.execution_id)
 
         cash_before = self._cash
-        quantity_before = self.open_qty_by_symbol.get(fill.symbol, 0.0)
+        quantity_before = self._open_qty_by_symbol.get(fill.symbol, 0.0)
         # A new lot must be marked from the fill that created it, not from a
         # stale price cached before the execution.
         self._last_prices[fill.symbol] = float(fill.price)
@@ -95,7 +95,7 @@ class BasicPortfolio(Portfolio):
             raise ValueError(f"Unsupported fill side: {fill.side}")
         self._apply(fill)
 
-        quantity_after = self.open_qty_by_symbol.get(fill.symbol, 0.0)
+        quantity_after = self._open_qty_by_symbol.get(fill.symbol, 0.0)
         if (
             abs(self._cash - cash_before) > 1e-12
             or abs(quantity_after - quantity_before) > 1e-12
@@ -139,11 +139,11 @@ class BasicPortfolio(Portfolio):
         unrealised_pnl: float = 0.0
 
         for symbol, quantity in self._open_qty_by_symbol.items():
-            if symbol not in prices:
+            price = prices.get(symbol)
+            if price is None:
                 raise KeyError(f"Price for symbol {symbol} not provided in prices dict.")
 
-            current_price: float = float(prices[symbol])
-            value = quantity * current_price * self._multiplier(symbol)
+            value = quantity * float(price) * self._contracts.get(symbol).multiplier
             positions_value += value
             unrealised_pnl += value - self._open_cost_by_symbol.get(symbol, 0.0)
 
@@ -154,7 +154,7 @@ class BasicPortfolio(Portfolio):
             equity=equity,
             realised_pnl=self._realised_pnl,
             unrealised_pnl=unrealised_pnl,
-            num_open_trades=sum(len(t) for t in self._open_trades.values()),
+            num_open_trades=self.open_position_count,
         )
 
         if equity > self._peak_equity:
@@ -202,7 +202,7 @@ class BasicPortfolio(Portfolio):
 
     @property
     def open_position_count(self) -> int:
-        return sum(len(trades) for trades in self._open_trades.values())
+        return sum(map(len, self._open_trades.values()))
 
     @property
     def open_qty_by_symbol(self) -> dict[str, float]:
