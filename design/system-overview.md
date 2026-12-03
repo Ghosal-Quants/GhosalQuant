@@ -1196,7 +1196,8 @@ inserted with `INSERT OR IGNORE`, so replaying a poll that was already recorded 
 `ExecutionSystem(..., journal=EventStore(...))` records every fill before applying it, and commits the journal
 after the batch. Because the write and the portfolio update commit together, "journalled" and "applied" mean the
 same thing on disk: a process that dies partway rolls the journal back and reapplies the fill next run, and one
-that dies after committing skips it, because the journal refuses an execution it already holds.
+that dies after committing skips it, because the journal refuses an execution it already holds. Fills without an
+execution id that are alike in everything else are numbered, so each is booked and a later run still skips them all.
 
 Without a journal the loop behaves exactly as before. Note the portfolio itself is not checkpointed — live, it is
 re-seeded from the venue with `BasicPortfolio.adopt`, which is authoritative for positions in a way a local copy

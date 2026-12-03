@@ -1,11 +1,14 @@
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 
+from ghosalquant.brokerage.fills import QueueAwareFill
 from ghosalquant.brokerage.open_orders import OpenOrderQueries
 from ghosalquant.brokerage.order_book_sim import OrderBookSimBroker
 from ghosalquant.brokerage.simulated import SimBroker
+from ghosalquant.brokerage.simulation import SimulatedBroker
 from ghosalquant.core import metadata_keys
 from ghosalquant.core.types import (
     Bar,
@@ -793,6 +796,28 @@ def test_a_fill_already_in_the_journal_is_not_applied_again(tmp_path):
         assert repeat.fills == []
         assert portfolio.open_qty_by_symbol.get("TEST", 0.0) == 0.0
         assert len(reopened.events()) == applied
+
+
+def test_fills_alike_in_everything_are_all_booked(tmp_path):
+    class TwoFills(SimulatedBroker):
+        def get_fills(self):
+            return [replace(fill, broker_order_id=None) for fill in super().get_fills() for _ in range(2)]
+
+    path = tmp_path / "journal.db"
+    for booked in (2.0, 0.0):
+        with EventStore(path) as journal:
+            system = ExecutionSystem(
+                ListDataSource([_book(0, [(99.0, 500.0)], [(100.0, 500.0)])]),
+                _FillOnce(),
+                portfolio=BasicPortfolio(init_capital=10_000.0),
+                risk_manager=RiskManager(),
+                broker=TwoFills(QueueAwareFill()),
+                journal=journal,
+            )
+            _run(system)
+
+            assert system.portfolio.open_qty_by_symbol.get("TEST", 0.0) == booked
+            assert len(journal.events()) == 2
 
 
 def test_a_run_that_dies_before_committing_replays_the_fill(tmp_path, monkeypatch):
