@@ -443,6 +443,28 @@ def test_a_trade_id_belongs_to_its_symbol(tmp_path):
             assert recorder.record_count == 2
 
 
+def test_an_outage_is_not_replayed_as_observations(tmp_path):
+    with OrderBookRecorder(tmp_path, max_gap_seconds=30) as recorder:
+        for second in (0, 10, 20, 3600, 3610):
+            recorder.record(make_book(second, 100.0))
+
+    replayed = drain(RecordedDataSource(tmp_path))
+    assert [(event.time_stamp - T0).total_seconds() for event in replayed] == [0, 10, 20, 3600, 3610]
+    rows = list(storage.iter_stream_records(tmp_path / "order_book_events.jsonl"))
+    assert [(row["snapshot_reason"], row["snapshot_state_changed"]) for row in rows] == [
+        ("first_seen", True), ("after_gap", False),
+    ]
+
+
+def test_the_market_event_recorder_passes_the_gap_to_its_books(tmp_path):
+    with MarketEventRecorder(tmp_path, max_gap_seconds=30) as recorder:
+        for second in (0, 3600):
+            recorder.record(make_book(second, 100.0))
+            recorder.record(make_trade(second))
+
+    assert recorder.order_books.record_count == 2
+
+
 def test_the_deduplication_window_is_bounded(tmp_path):
     with PublicTradeRecorder(tmp_path, max_tracked_trade_ids=2) as recorder:
         recorder.record_all([make_trade(index, f"t{index}") for index in range(4)])
