@@ -876,6 +876,8 @@ A queue-aware broker for L2 order books. Use it whenever the data source yields 
   price and consumes the queue ahead of it, or when the book itself crosses its limit.
 - Whoever crosses pays the resting side's price: an order that is marketable **on submission**
   takes the level price as a taker, while an order the book later crosses keeps **its own limit**.
+  With latency, an order that crossed when it was sent takes the first book after it arrives, if it
+  still crosses.
 - One print is shared across eligible orders by price-then-time priority, the queue ahead of each
   drawing on it too, and `public_trade_participation` caps how much of a print at an order's own
   price can reach it; a print through the order's price fills it first. A symbol's repeated
