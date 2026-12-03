@@ -1,11 +1,18 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
 from typing import Any, AsyncIterable, Iterable, Iterator, Mapping
 import heapq
 
-from ..core.types import MarketEvent
-from ..recording.events import BAR_KIND, ORDER_BOOK_KIND, PUBLIC_TRADE_KIND, market_event_from_record
+from ..core.types import MarketEvent, OrderBook
+from ..recording.events import (
+    BAR_KIND,
+    ORDER_BOOK_KIND,
+    PUBLIC_TRADE_KIND,
+    event_time_from_record,
+    market_event_from_record,
+    order_book_from_record,
+)
 from ..recording.intervals import (
     INTERVAL_COUNT_COLUMN,
     INTERVAL_FIRST_COLUMN,
@@ -59,6 +66,7 @@ class RecordedDataSource(DataSource):
 
     A replay drives a strategy the same way the live session did, except that a reconstructed
     observation reports ``sequence`` as ``None``: reusing the last number would break a gap check.
+    Prints replay when they traded, so run it with ``ExecutionSystem(replay_observed_at=True)``.
     """
 
     def __init__(
@@ -130,57 +138,89 @@ class _RecordedStream(DataSource):
         self._intervals = intervals
 
     async def __aiter__(self) -> AsyncIterable[MarketEvent]:
-        rows = self._plain_rows() if self._intervals is None else self._rehydrated_rows()
-        for row in rows:
-            event = market_event_from_record(row)
+        if self._intervals is None:
+            events = map(market_event_from_record, self._rows_by_event_time())
+        else:
+            events = self._rehydrated_books()
+        for event in events:
             if not _within(event.time_stamp, self._owner.start, self._owner.end):
                 continue
             yield event
 
-    def _plain_rows(self) -> Iterator[dict[str, Any]]:
+    def _rows(self) -> Iterator[dict[str, Any]]:
         for row in iter_stream_records(self._path):
-            if self._keeps(row):
+            if self._symbols is None or str(row.get("symbol")) in self._symbols:
                 yield row
 
-    def _rehydrated_rows(self) -> Iterator[dict[str, Any]]:
+    def _rows_by_event_time(self) -> Iterator[dict[str, Any]]:
+        """The rows in event order. A print reported late was recorded after events that followed it."""
+        delay = _longest_delay(self._rows())
+        held: list[tuple[datetime, int, dict[str, Any]]] = []
+        latest: datetime | None = None
+        for index, row in enumerate(self._rows()):
+            at = _as_utc(event_time_from_record(row))
+            latest = at if latest is None else max(latest, at)
+            heapq.heappush(held, (at, index, row))
+            while held and held[0][0] <= latest - delay:
+                yield heapq.heappop(held)[2]
+        while held:
+            yield heapq.heappop(held)[2]
+
+    def _rehydrated_books(self) -> Iterator[OrderBook]:
         """
         Expand every record's repeats in one pass, in time order.
 
         One symbol's repeats run past other symbols' records, so expansions have to interleave.
-        Each record becomes a cursor holding one row at a time, ordered in a heap by observation
+        Each record becomes a cursor holding one book at a time, ordered in a heap by observation
         time; reading a record at ``t`` releases everything before ``t``, since nothing later can
-        be older than the record it belongs to. The heap therefore holds one row per symbol in
+        be older than the record it belongs to. The heap therefore holds one book per symbol in
         flight, not the expanded timeline. Ties go to whichever symbol appeared first.
         """
-        heap: list[tuple[datetime, int, int, dict[str, Any], Iterator[dict[str, Any]]]] = []
+        heap: list[tuple[datetime, int, int, OrderBook, Iterator[tuple[datetime, OrderBook]]]] = []
         ranks: dict[str, int] = {}
         sequence = count()
 
-        def advance(cursor: Iterator[dict[str, Any]]) -> None:
-            row = next(cursor, None)
-            if row is not None:
-                rank = ranks.setdefault(str(row.get("symbol")), len(ranks))
-                heapq.heappush(
-                    heap, (_as_utc(row["observed_at"]), rank, next(sequence), row, cursor)
-                )
+        def advance(cursor: Iterator[tuple[datetime, OrderBook]]) -> None:
+            observation = next(cursor, None)
+            if observation is not None:
+                observed_at, book = observation
+                rank = ranks.setdefault(book.symbol, len(ranks))
+                heapq.heappush(heap, (observed_at, rank, next(sequence), book, cursor))
 
-        def release(until: datetime | None) -> Iterator[dict[str, Any]]:
+        def release(until: datetime | None) -> Iterator[OrderBook]:
             while heap and (until is None or heap[0][0] < until):
-                *_, row, cursor = heapq.heappop(heap)
-                yield row
+                *_, book, cursor = heapq.heappop(heap)
+                yield book
                 advance(cursor)
 
-        for record in iter_stream_records(self._path):
-            if not self._keeps(record):
-                continue
+        for record in self._rows():
             yield from release(_record_time(record))
             interval = self._intervals.get(int(record.get("event_index") or 0))
             expanded = record if interval is None else dict(record) | dict(interval)
-            advance(iter_rehydrated_records([expanded]))
+            advance(_observations(expanded))
         yield from release(None)
 
-    def _keeps(self, row: Mapping[str, Any]) -> bool:
-        return self._symbols is None or str(row.get("symbol")) in self._symbols
+
+def _observations(record: Mapping[str, Any]) -> Iterator[tuple[datetime, OrderBook]]:
+    """The record's book at each time it was observed. Its levels never change, so they are built once."""
+    book: OrderBook | None = None
+    for row in iter_rehydrated_records([record]):
+        if book is None:
+            book = order_book_from_record(row)
+        else:
+            book = book.replace(time_stamp=event_time_from_record(row), sequence=None)
+        yield _as_utc(row["observed_at"]), book
+
+
+def _longest_delay(rows: Iterable[Mapping[str, Any]]) -> timedelta:
+    """The furthest a row goes back in time from one before it."""
+    delay = timedelta(0)
+    latest: datetime | None = None
+    for row in rows:
+        at = _as_utc(event_time_from_record(row))
+        latest = at if latest is None else max(latest, at)
+        delay = max(delay, latest - at)
+    return delay
 
 
 def _interval_index(recording_dir: Path, path: Path) -> dict[int, dict[str, Any]]:

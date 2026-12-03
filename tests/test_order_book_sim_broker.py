@@ -6,6 +6,7 @@ import pytest
 from ghosalquant.brokerage.open_orders import OpenOrderQueries
 from ghosalquant.brokerage.order_book_sim import OrderBookSimBroker
 from ghosalquant.core import metadata_keys
+from ghosalquant.core.contracts import Contract, ContractRegistry
 from ghosalquant.core.types import (
     BookLevel,
     Liquidity,
@@ -110,6 +111,17 @@ def test_maker_order_rests_behind_displayed_queue_and_needs_a_print():
     assert broker.open_order_views("TEST")[0].remaining_quantity == 2.0
 
 
+def test_an_open_order_view_keeps_the_quantity_it_was_taken_with():
+    broker = _broker(model_queue_position=False)
+    broker.on_order_book(_book(0, [(100.0, 12)], [(100.5, 10)]))
+    broker.submit(_order(0, SignalType.BUY, 5.0, 100.0, Liquidity.MAKER))
+    before = broker.open_order_views("TEST")[0]
+
+    broker.on_public_trade(_trade(1, 100.0, 2.0, "t1"))
+    assert broker.open_order_views("TEST")[0].remaining_quantity == 3.0
+    assert before.remaining_quantity == 5.0
+
+
 def test_print_must_reach_the_limit():
     broker = _broker()
     broker.on_order_book(_book(0, [(100.0, 0)], [(101.0, 5)]))
@@ -206,6 +218,16 @@ def test_duplicate_trade_ids_are_ignored():
     assert sum(f.quantity for f in broker.get_fills()) == 2.0
 
 
+def test_a_trade_id_belongs_to_its_symbol():
+    broker = _broker()
+    broker.on_order_book(_book(0, [(10.0, 0.5)], [(11.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 1.0, 10.5))
+    broker.on_public_trade(_trade(1, 10.0, 5.0, trade_id="1", symbol="OTHER"))
+    broker.on_public_trade(_trade(1, 10.0, 5.0, trade_id="1"))
+
+    assert [fill.quantity for fill in broker.get_fills()] == [1.0]
+
+
 def test_a_duplicate_print_does_not_advance_the_queue():
     broker = _broker()
     broker.on_order_book(_book(0, [(100.0, 5)], [(101.0, 5)]))
@@ -259,6 +281,69 @@ def test_a_maker_order_that_crosses_on_arrival_takes_the_level_as_a_taker():
     assert broker.open_order_views("TEST")[0].remaining_quantity == 1.0
 
 
+def test_a_maker_order_that_crosses_on_arrival_after_latency_takes_the_level_too():
+    broker = _broker(maker_rebate_bps=10.0, taker_fee_bps=20.0, min_latency_ms=500)
+    broker.on_order_book(_book(0, [(9.0, 5)], [(10.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 2.0, 11.0))
+    broker.on_public_trade(_trade(1, 10.0, 5.0))
+    assert broker.get_fills() == []
+
+    broker.on_order_book(_book(2, [(9.0, 5)], [(10.0, 5)]))
+
+    fill, = broker.get_fills()
+    assert (fill.price, fill.quantity, fill.liquidity) == (10.0, 2.0, Liquidity.TAKER)
+    assert fill.commission == pytest.approx(20.0 * 20 / 10_000)
+
+
+@pytest.mark.parametrize("latency_ms", [0, 500])
+def test_a_maker_order_does_not_cross_depth_we_have_taken(latency_ms):
+    broker = _broker(min_latency_ms=latency_ms)
+    broker.on_order_book(_book(0, [(9.0, 5)], [(10.0, 5), (11.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 5.0, 10.0, Liquidity.TAKER))
+    broker.on_order_book(_book(1, [(9.0, 5)], [(10.0, 5), (11.0, 5)]))
+    broker.get_fills()
+
+    broker.submit(_order(1, SignalType.BUY, 2.0, 10.0, Liquidity.MAKER))
+    broker.on_public_trade(_trade(2, 9.5, 5.0))
+
+    fill, = broker.get_fills()
+    assert (fill.price, fill.quantity, fill.liquidity) == (10.0, 2.0, Liquidity.MAKER)
+
+
+def test_a_maker_order_the_book_comes_to_after_latency_keeps_its_own_limit():
+    broker = _broker(min_latency_ms=500)
+    broker.on_order_book(_book(0, [(9.0, 5)], [(12.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 2.0, 11.0))
+
+    broker.on_order_book(_book(2, [(9.0, 5)], [(10.0, 5)]))
+
+    fill, = broker.get_fills()
+    assert (fill.price, fill.liquidity) == (11.0, Liquidity.MAKER)
+
+
+def test_a_maker_order_the_market_leaves_before_it_arrives_rests():
+    broker = _broker(min_latency_ms=500)
+    broker.on_order_book(_book(0, [(9.0, 5)], [(10.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 2.0, 11.0))
+
+    broker.on_order_book(_book(2, [(9.0, 5)], [(12.0, 5)]))
+    assert broker.get_fills() == []
+
+    broker.on_order_book(_book(3, [(9.0, 5)], [(10.0, 5)]))
+    fill, = broker.get_fills()
+    assert (fill.price, fill.liquidity) == (11.0, Liquidity.MAKER)
+
+
+def test_fees_are_charged_on_what_a_contract_is_worth():
+    contracts = ContractRegistry([Contract("TEST", "TEST", multiplier=100.0)])
+    broker = _broker(taker_fee_bps=20.0, contracts=contracts)
+    broker.on_order_book(_book(0, [(9.0, 5)], [(10.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 2.0, 10.0, Liquidity.TAKER))
+
+    fill, = broker.get_fills()
+    assert fill.commission == pytest.approx(2.0 * 10.0 * 100.0 * 20 / 10_000)
+
+
 def test_a_venue_model_sees_each_fill_as_it_is_booked():
     class Recording(OrderBookSimBroker):
         def __init__(self) -> None:
@@ -289,6 +374,16 @@ def test_taker_consumption_is_withheld_from_the_book_until_redisplayed():
     # Once the venue redisplays more size the withheld amount decays away.
     refreshed = broker.on_order_book(_book(2, [(99.0, 5)], [(100.0, 14)]))
     assert refreshed.best_ask.quantity == 14.0
+
+
+def test_consumed_depth_is_withheld_once_where_a_venue_lists_each_order():
+    broker = _broker()
+    asks = [(100.0, 3), (100.0, 4)]
+    broker.on_order_book(_book(0, [(99.0, 5)], asks))
+    broker.submit(_order(0, SignalType.BUY, 4.0, 100.0, Liquidity.TAKER))
+
+    adjusted = broker.on_order_book(_book(1, [(99.0, 5)], asks))
+    assert [level.quantity for level in adjusted.asks] == [3.0]
 
 
 def test_a_level_the_venue_requotes_is_no_longer_withheld():
@@ -479,6 +574,22 @@ def test_a_taker_arriving_between_quotes_waits_for_the_next_one():
     fills = broker.get_fills()
 
     assert [(f.quantity, f.price) for f in fills] == [(5.0, 100.5)]
+    assert broker.open_order_views() == ()
+
+
+def test_latency_keeps_an_order_off_the_quote_it_was_decided_on():
+    """An order reaches the venue its latency after the decision and crosses the first quote from then on."""
+    broker = OrderBookSimBroker(maker_rebate_bps=0.0, taker_fee_bps=0.0, min_latency_ms=30_000, max_latency_ms=30_000)
+    broker.on_market_event(_book(0, [(99.0, 5.0)], [(100.0, 5.0)]))
+
+    broker.submit(_order(0, SignalType.BUY, 5.0, 100.5, Liquidity.TAKER))
+    assert broker.get_fills() == []
+
+    broker.on_market_event(_book(20, [(99.0, 5.0)], [(100.0, 5.0)]))  # still in flight
+    assert broker.get_fills() == []
+
+    broker.on_market_event(_book(30, [(99.5, 5.0)], [(100.5, 5.0)]))
+    assert [(f.quantity, f.price, f.time_stamp) for f in broker.get_fills()] == [(5.0, 100.5, _at(30))]
     assert broker.open_order_views() == ()
 
 

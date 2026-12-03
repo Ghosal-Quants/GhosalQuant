@@ -1,7 +1,8 @@
 from .portfolio_base import Portfolio
 from .basic_portfolio import BasicPortfolio
+from .fair_value import FairValue, FairValueConfig, FairValueMarks
 from .lots import LotLadder, lot_ladders
-from .marks import MarkPolicy, mark_from_book, mark_from_trade
+from .marks import Marker, MarkPolicy, mark_from_book, mark_from_trade
 from .valuation import (
     DepthLiquidation,
     PortfolioValuation,
@@ -15,8 +16,12 @@ from .valuation import (
 __all__ = [
     "Portfolio",
     "BasicPortfolio",
+    "FairValue",
+    "FairValueConfig",
+    "FairValueMarks",
     "LotLadder",
     "lot_ladders",
+    "Marker",
     "MarkPolicy",
     "mark_from_book",
     "mark_from_trade",

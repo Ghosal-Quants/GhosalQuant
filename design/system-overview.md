@@ -147,22 +147,27 @@ A `DataSource` yields `MarketEvent`s: `Bar`s, `OrderBook`s, and `PublicTrade`s i
    that symbol has an event, so without this an order stays visible long after the venue would have cancelled it.
 1. Passes the event to the `Broker` (`on_bar` / `on_order_book` / `on_public_trade`). A simulation broker may return
    an adjusted view of an order book for the strategy to see.
-2. Marks the `Portfolio` from the **raw** event: a bar's close, a two-sided book's mid (or bid/ask under
+2. Drains any new `Fill`s from the `Broker`, feeds them into the `Portfolio`, and calls `Strategy.on_fill`; then
+   feeds it the broker's `CashFlow`s.
+3. Records the bar close in `price_history` (bars only — the risk rules read it as a bar series).
+4. Marks the `Portfolio` from the **raw** event: a bar's close, a two-sided book's mid (or bid/ask under
    `MarkPolicy.CONSERVATIVE`), or a print. A one-sided book leaves the previous mark in place. Bars snapshot equity
    every time; books and prints snapshot at most once per `snapshot_interval` (and whenever a fill changed the
    accounting), so a high-frequency book feed does not bloat the equity curve. Under `MarkPolicy.BARS` only bars
    mark, for a venue that publishes its own mark price.
-3. Records the bar close in `price_history` (bars only — the risk rules read it as a bar series).
-4. Drains any new `Fill`s from the `Broker`, feeds them into the `Portfolio`, and calls `Strategy.on_fill`; then
-   feeds it the broker's `CashFlow`s.
-5. Dispatches the event to `on_market_data(bar)`, `on_order_book(book, context)`, or `on_public_trade(trade, context)`
+5. Settles contracts whose expiry has passed (§2.8).
+6. Dispatches the event to `on_market_data(bar)`, `on_order_book(book, context)`, or `on_public_trade(trade, context)`
    and passes each resulting `Signal` through the sinks and the `RiskManager`; accepted orders are reported back
    through `Strategy.on_order_accepted(order, broker_order_id)`. An order with `REPLACE_ENTRY_ORDERS` or
-   `REPLACE_EXIT_ORDERS` first cancels the symbol's resting orders on its side. If the venue has not confirmed yet, the
+   `REPLACE_EXIT_ORDERS` first cancels the symbol's resting orders on the signal's side, or only those in
+   `REPLACE_ORDER_SLOTS`, and is risk checked without them. If the venue has not confirmed yet, the
    order is held and sent on a later event once they have gone, so the old and new orders cannot both fill. A held
    order is dropped if a replaced order fills, if a newer replacement arrives, or after 30 seconds.
 
-The `RiskContext` and `StrategyContext` for an event are built once, lazily, and shared by every signal it produces.
+The `RiskContext` and `StrategyContext` are built lazily and rebuilt after each order an event sends.
+
+A print can be reported late, its `observed_at` after its `time_stamp`. With `replay_observed_at=True`, which
+`Backtester` sets, the broker sees it at the time it traded, and the marks and the strategy once it was reported.
 
 ## 2 Core types
 The primary types used throughout the system are defined in `ghosalquant.core.types`. The ones a strategy works
@@ -307,9 +312,10 @@ class RiskContext:
     peak_equity: float | None = None
     current_equity: float | None = None
     cash: float | None = None
-    price_history: dict[str, list[float]] | None = None
+    price_history: Mapping[str, list[float]] | None = None
     open_orders: tuple[OpenOrderView, ...] = ()
     contracts: ContractRegistry
+    last_prices: dict[str, float]
 ```
 
 ### 2.8 Contracts
@@ -323,6 +329,8 @@ Contract(symbol="AAPL  260116C00150000", underlier="AAPL", multiplier=100.0,
 
 `underlier` is the contract's own symbol for a share, so netting a derivative against its underlying is one lookup
 rather than a special case.
+
+`initial_margin` is the share of its value a position posts as margin; the default of 1 is fully paid.
 
 `ContractRegistry` holds them, and never returns `None`: a symbol nobody registered is a share of itself, so an
 empty registry behaves exactly as no registry at all and only what is *not* a share has to be described. It never
@@ -432,6 +440,10 @@ class Liquidity(str, Enum):
     MAKER = "maker"
     TAKER = "taker"
 ```
+
+`ghosalquant.core.depth` reads a book: `without_orders(book, orders)` is the book less our own resting orders,
+`sweep(book, side, quantity, limit_price=...)` is what an order would take at once (`sweep_levels` for one side), and
+`price_at_depth(levels, quantity)` is the price where one side reaches that depth.
 
 `OpenOrderView` is the read-only view of a resting order that brokers implementing `OpenOrderQueries` expose; it
 appears in `StrategyContext.open_orders` (this symbol) and `RiskContext.open_orders` (all symbols).
@@ -573,8 +585,8 @@ Risk management sits between signal generation and order execution. The `RiskMan
 ### 6.1 How it works
 1. A `Signal` is converted into a mutable `OrderDraft`.
 2. A `TARGET_WEIGHT` in the signal's metadata becomes the trade that brings the position to that share of equity,
-   net of what is held and resting. A buy is capped at what `RiskContext.cash` pays for, keeping `cash_buffer`
-   (default 1%) of equity unspent for the move before it fills: the portfolio refuses a fill it can't afford.
+   net of what is held and resting. A buy is capped at what the account can carry, keeping `cash_buffer`
+   (default 1%) of equity unspent for the move before it fills.
 3. Each `RiskRule` in the chain calls `apply(draft, context) -> bool`.
    - Rules can mutate the draft (e.g. resize quantity) or return `False` to block the order entirely.
 4. If all rules pass and the draft has a positive quantity, an immutable `Order` is created and returned. A draft
@@ -594,6 +606,9 @@ Risk management sits between signal generation and order execution. The `RiskMan
 | `FractionalKellySizer` | Sizes a `BUY` at `fraction` of the Kelly stake computed from the signal's `confidence`, `take_profit` and `stop_loss`, capped at `max_notional_fraction` of sizing capital. Blocks a buy with no edge. |
 | `MaxSymbolExposure` | Caps one symbol's notional as a fraction of sizing capital, counting resting buys and charging a taker's fee (or the order's `RISK_UNIT_COST`) into the ceiling. Trims rather than blocks where there is room. |
 | `CashAllocationRule` | Keeps dry powder: trims a `BUY` to the tightest of the account, symbol, bucket and per-order ceilings on how much may sit in resting buys. |
+| `BuyingPower` | Trims an order to what the account's cash and margin can carry beside its resting orders. `buffer` keeps back a share of equity. Closing is always allowed. |
+| `LongOnly` | Trims a `SELL` to the part of the position no resting sell offers. |
+| `PriceCollar` | Blocks a buy limited more than `max_deviation` above the last price, or a sell that far below it. |
 | `TickRounding` | Rounds a limit price to one the venue accepts. A buy floors and a sell ceilings, so it can only move the price in the trader's favour. `tick_size_by_symbol` overrides the default per instrument. |
 
 Rules report through `logging`, one logger per rule module, so a backtest is quiet unless you ask for it.
@@ -634,9 +649,9 @@ Backtesting is handled by the `Backtester` base class from `ghosalquant.backtest
 
 ### 7.1 `Backtester`
 - **Constructor**: Accepts `strategy`, `data_src`, and optionally `signal_destination`, `portfolio`, `risk_manager`,
-  and `config`. If no portfolio is given, a `BasicPortfolio` with 10,000 initial capital is created. If no risk
-  manager is given, one is built from `config.risk` when `config.system.use_risk_manager` is set (the default), and
-  one with no rules otherwise.
+  `broker`, `config`, `contracts`, `mark_policy` and `snapshot_interval`. If no portfolio is given, a `BasicPortfolio`
+  with 10,000 initial capital is created. If no risk manager is given, one is built from `config.risk` when
+  `config.system.use_risk_manager` is set (the default), and one with no rules otherwise.
 - **`Backtester.from_config(strategy, config_path=..., config=...)`**: Class method that takes a `Config` or loads one
   from YAML, creates the appropriate `DataSource` via `datasource_from_config`, and wires everything together. The
   config needs `DATA` and `TIME_RANGE`.
@@ -659,17 +674,21 @@ Sortino, Calmar, annualised return, return and downside volatility, and max draw
 `EquityPoint` or a `pandas.DataFrame`, and the curve does not have to be evenly spaced: periods per year are inferred
 from elapsed time, so an event-driven curve annualises correctly. `risk_free_rate` is annual. Ratios that are not
 meaningful for the path (a flat curve, a single point, no losing period) come back as `None` rather than an
-artificial infinity.
+artificial infinity. `deposits`, as `(time, amount)` with withdrawals negative, keeps money paid into the account
+from counting as a return.
 
 `calculate_kpms(portfolio)` calls it, so every backtest reports these alongside win rate and PnL. Also available:
 `max_drawdown(equity)` over any iterable of values and `format_metric(value, fmt)`, which renders `None` and
 non-finite values as `n/a`.
 
+`markouts(fills, marks, horizons)` reports what fills were worth each horizon later, in basis points of notional and
+positive in our favour. A horizon of zero is the edge at the fill. `contracts` supplies the multipliers.
+
 ### 7.4 Performance Gates
 `ghosalquant.metrics` also provides a small go/no-go checklist for deciding whether a change is worth promoting.
 A `GateSpec` names a metric, a comparator, and a threshold; both sides may be literals or a `MetricRef` naming metric
 keys (the first present one wins), `offset` requires a margin over the threshold, and `magnitude` compares absolute
-values, which is how drawdowns are compared.
+values, which is how drawdowns are compared. A metric that is `None` fails its gates, and one that is missing raises.
 
 ```python
 from ghosalquant.metrics import GateSpec, MetricRef, evaluate_gates, with_winner_concentration
@@ -731,15 +750,14 @@ The default implementation (`ghosalquant.portfolio.basic_portfolio`). Key behavi
   on `SELL` fills using LIFO order. Supports partial closes. A fill carrying an `execution_id` is applied once and
   only once — a venue can report the same execution twice, and applying it again invents a position the account
   never held. Fills without one (a simulated broker has none) are applied as before.
-- **Unaffordable fills are refused.** A fill that opens or adds to a long position and costs more than the cash
-  balance (notional plus commission) is not booked and is logged at `WARNING`. The broker has still filled it, so
-  the two disagree from then on; sizing with `TARGET_WEIGHT` (§6.1) keeps buys within cash.
-- **`fill_count`**: Fills that changed cash or a position, so a refused or duplicate fill is not counted.
+- **Every fill is booked**, whatever it does to cash: the broker has filled it. `BuyingPower` (§6.2) and
+  `TARGET_WEIGHT` (§6.1) keep orders within the account.
+- **`fill_count`**: Fills that changed cash or a position, so a duplicate fill is not counted.
   `calculate_kpms` reports it as `BacktestKPMs.fills`.
 - **Positions are signed.** A fill nets against what is held: it opens, reduces, or reverses through flat, so a
   sell with nothing to sell opens a short rather than doing nothing. That is how selling premium works, and it is
-  what `open_qty_by_symbol` being negative means. Margin is not modelled — what may be shorted is a risk rule's
-  business, not the portfolio's.
+  what `open_qty_by_symbol` being negative means. What may be shorted is a risk rule's business (`BuyingPower`,
+  `LongOnly`), not the portfolio's.
 - **`adopt(cash, positions)`**: Start from what the account actually holds instead of from `init_capital`. A live
   session inherits cash and positions this process did not create, and every capital-aware risk rule sizes from
   equity, so starting flat means sizing against a number nobody chose. Must be called before any fills.
@@ -754,7 +772,9 @@ The applied-execution set is in memory. Across a restart the venue is the author
 from the account, and `ExecutionSystem`'s journal (§15.4) is what stops a fill being applied twice.
 
 `ghosalquant.portfolio.marks` holds the `MarkPolicy` (`MID`, `CONSERVATIVE` or `BARS`) and the `mark_from_book` /
-`mark_from_trade` functions the loop uses.
+`mark_from_trade` functions it uses. A `mark_policy` is any `Marker`. `FairValueMarks(FairValueConfig(depth=...))` is
+one for markets that trade rarely: the median of the last price and of quantity-weighted median prices over each
+half-life, each held between the prices where `depth` is bid and offered. `to_dict` / `from_dict` save its state.
 
 ### 8.2 Executable Valuation
 `PortfolioValuationEngine` (`ghosalquant.portfolio.valuation`) values a portfolio three ways at once:
@@ -825,7 +845,8 @@ Simulation is one broker plus a pluggable market model. `SimulatedBroker`
 latency, rejection, the working-order registry, time-to-live expiry, cancellation, commission and
 fill delivery — and delegates "what does this resting order fill against this event?" to a
 `FillModel` (`ghosalquant.brokerage.fills`). Commission is likewise a model:
-`PerShareCommission` or `MakerTakerCommission` (`ghosalquant.brokerage.commissions`).
+`PerShareCommission` or `MakerTakerCommission` (`ghosalquant.brokerage.commissions`), charged on
+notional that includes a contract's multiplier when the broker has the `ContractRegistry`.
 
 ```python
 SimulatedBroker(
@@ -871,10 +892,12 @@ A queue-aware broker for L2 order books. Use it whenever the data source yields 
   price and consumes the queue ahead of it, or when the book itself crosses its limit.
 - Whoever crosses pays the resting side's price: an order that is marketable **on submission**
   takes the level price as a taker, while an order the book later crosses keeps **its own limit**.
+  With latency, an order that crossed when it was sent takes the first book after it arrives, if it
+  still crosses.
 - One print is shared across eligible orders by price-then-time priority, the queue ahead of each
   drawing on it too, and `public_trade_participation` caps how much of a print at an order's own
-  price can reach it; a print through the order's price fills it first. Repeated `trade_id`s are
-  ignored.
+  price can reach it; a print through the order's price fills it first. A symbol's repeated
+  `trade_id`s are ignored.
 - `lot_size` floors fills to whole units; `maker_rebate_bps` is credited as a negative
   `Fill.commission` while `taker_fee_bps` is charged. Both fee arguments are required.
 - Depth the broker consumes is withheld from the book returned by `on_order_book` until the venue
@@ -1069,8 +1092,8 @@ Readers do not need to know which part of a stream is sealed:
 ### 13.2 Recorders
 | Recorder | Stream | Behaviour |
 |---|---|---|
-| `OrderBookRecorder` | `order_book_events.jsonl` | Writes a book only when it changes, to `depth` levels when capped. |
-| `PublicTradeRecorder` | `public_trades.jsonl` | Drops prints already seen, against a bounded window of trade ids (`max_tracked_trade_ids`). A print with no id is always recorded. |
+| `OrderBookRecorder` | `order_book_events.jsonl` | Writes a book only when it changes, to `depth` levels when capped, or after a silence longer than `max_gap_seconds`. |
+| `PublicTradeRecorder` | `public_trades.jsonl` | Drops prints already seen, by symbol and id, against a bounded window (`max_tracked_trade_ids`). A print with no id is always recorded. |
 | `BarRecorder` | `bars.jsonl` | Writes bars as they arrive. |
 | `MarketEventRecorder` | all of the above | Routes a mixed stream by type, opening each stream on first use. |
 
@@ -1105,6 +1128,7 @@ await ExecutionSystem(replay, strategy, portfolio=portfolio, risk_manager=risk, 
 ```
 `RecordingDataSource` yields exactly the events it records, so the live run is unaffected. `RecordedDataSource`
 merges the recorded streams back into one time-ordered stream, narrowed by `kinds`, `symbols`, `start` and `end`.
+Prints replay when they traded, so run it with `replay_observed_at=True` (§1.1).
 
 Books are stored only when they change, but a replay puts the repeats back by default, so a strategy is woken as
 often as it was live. A strategy that pulls its quote after thirty stale seconds needs a tick during those seconds
@@ -1169,8 +1193,8 @@ WAL with `synchronous=FULL`, one row per event, ordered by an autoincrementing `
 committed; `checkpoint(state)` writes the state and commits both in one transaction. After a crash the state you
 load is exactly the state the events on disk add up to — never a checkpoint ahead of its journal, nor a journal
 whose events were already folded into a state that was never saved. `rollback()` discards the events a failed poll
-wrote. Events are keyed by a hash of their own content and inserted with `INSERT OR IGNORE`, so replaying a poll
-that was already recorded adds nothing.
+wrote, as does leaving its `with` block on an exception. Events are keyed by a hash of their own content and
+inserted with `INSERT OR IGNORE`, so replaying a poll that was already recorded adds nothing.
 
 | Call | Purpose |
 |---|---|
@@ -1184,7 +1208,8 @@ that was already recorded adds nothing.
 `ExecutionSystem(..., journal=EventStore(...))` records every fill before applying it, and commits the journal
 after the batch. Because the write and the portfolio update commit together, "journalled" and "applied" mean the
 same thing on disk: a process that dies partway rolls the journal back and reapplies the fill next run, and one
-that dies after committing skips it, because the journal refuses an execution it already holds.
+that dies after committing skips it, because the journal refuses an execution it already holds. Fills without an
+execution id that are alike in everything else are numbered, so each is booked and a later run still skips them all.
 
 Without a journal the loop behaves exactly as before. Note the portfolio itself is not checkpointed — live, it is
 re-seeded from the venue with `BasicPortfolio.adopt`, which is authoritative for positions in a way a local copy

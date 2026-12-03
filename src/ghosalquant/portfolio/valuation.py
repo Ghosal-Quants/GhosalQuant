@@ -5,6 +5,7 @@ from functools import lru_cache
 import math
 from typing import Iterable, Mapping
 
+from ..core.depth import price_key, sweep_levels
 from ..core.types import BookLevel, OrderBook, SignalType
 from .lots import LotLadder, lot_ladders
 
@@ -127,7 +128,7 @@ class PortfolioValuationEngine:
         self._position_symbols: tuple[str, ...] = ()
         self._market_version = 0
         self._symbol_market_version: dict[str, int] = {}
-        self._depth_cache: dict[tuple, tuple[tuple[BookLevel, ...], float]] = {}
+        self._depth_cache: dict[str, tuple[tuple, tuple[tuple[BookLevel, ...], float]]] = {}
         self._value_cache: dict[str, tuple[tuple, SymbolValuation]] = {}
         self._risk_cache: dict[str, tuple[tuple, _RiskValue | None]] = {}
         self._risk_dirty: set[str] = set()
@@ -294,9 +295,7 @@ class PortfolioValuationEngine:
             self._risk_dirty.update(symbol for symbol, deadline in self._risk_deadline.items() if time_stamp > deadline)
 
         changed = False
-        for symbol in self._position_symbols:
-            if symbol not in self._risk_dirty and symbol in self._risk_cache:
-                continue
+        for symbol in self._risk_dirty.intersection(self._ladders):
             seen = self._book_time(symbol)
             stale = self._is_stale(symbol, time_stamp, seen)
             own_signature = own_signatures.get(symbol, ())
@@ -309,7 +308,8 @@ class PortfolioValuationEngine:
                 self._risk_deadline.pop(symbol, None)
             changed = True
         self._risk_dirty.clear()
-        self._next_risk_deadline = min(self._risk_deadline.values(), default=None)
+        if changed:
+            self._next_risk_deadline = min(self._risk_deadline.values(), default=None)
 
         cash = float(portfolio.cash_balance)
         if changed or self._last_risk_equity is None or cash != self._risk_cash:
@@ -364,7 +364,7 @@ class PortfolioValuationEngine:
         for order in orders:
             if getattr(order, "side", None) is not SignalType.BUY:
                 continue
-            key = (str(order.symbol), _price_key(float(order.limit_price)))
+            key = (str(order.symbol), price_key(float(order.limit_price)))
             own[key] = own.get(key, 0.0) + max(0.0, float(order.remaining_quantity))
         by_symbol: dict[str, list[tuple[float, float]]] = {}
         for (symbol, price), quantity in own.items():
@@ -387,11 +387,11 @@ class PortfolioValuationEngine:
     def _external_depth(self, symbol: str, own_bids: Mapping, own_signature: tuple) -> tuple[tuple[BookLevel, ...], float]:
         book = self._executable_books.get(symbol)
         bids = () if book is None else book.bids
-        key = (symbol, bids, own_signature)
-        depth = self._depth_cache.get(key)
-        if depth is None:
-            depth = self._depth_cache[key] = _external_bids(symbol, bids, own_bids, self.lot_size)
-        return depth
+        key = (bids, own_signature)
+        cached = self._depth_cache.get(symbol)
+        if cached is None or cached[0] != key:
+            cached = self._depth_cache[symbol] = (key, _external_bids(symbol, bids, own_bids, self.lot_size))
+        return cached[1]
 
     def _risk_value(self, symbol: str, ladder: LotLadder, own_bids: Mapping, own_signature: tuple) -> _RiskValue:
         external, removed = self._external_depth(symbol, own_bids, own_signature)
@@ -478,7 +478,7 @@ def value_portfolio(
         for order in open_orders:
             if getattr(order, "side", None) is not SignalType.BUY:
                 continue
-            key = (str(order.symbol), _price_key(float(order.limit_price)))
+            key = (str(order.symbol), price_key(float(order.limit_price)))
             own[key] = own.get(key, 0.0) + max(0.0, float(order.remaining_quantity))
 
     values: list[SymbolValuation] = []
@@ -615,35 +615,17 @@ def _liquidate_cached(
     taker_fee_bps: float,
     currency_decimals: int,
 ) -> DepthLiquidation:
-    remaining = max(0.0, quantity)
-    gross = 0.0
-    sold = 0.0
-    levels_used = 0
-    worst_price: float | None = None
-    for level in bids:
-        available = max(0.0, float(level.quantity))
-        if available <= 0.0:
-            continue
-        take = min(remaining, available)
-        if take <= 0.0:
-            break
-        gross += take * float(level.price)
-        sold += take
-        remaining -= take
-        levels_used += 1
-        worst_price = float(level.price)
-        if remaining <= 1e-12:
-            break
-    gross = _round_currency(gross, currency_decimals)
+    sold = sweep_levels(bids, quantity)
+    gross = _round_currency(sold.notional, currency_decimals)
     fee = _round_currency(gross * taker_fee_bps / 10_000.0, currency_decimals)
     return DepthLiquidation(
-        sellable_quantity=sold,
+        sellable_quantity=sold.quantity,
         gross_proceeds=gross,
         exit_fee=fee,
         net_proceeds=_round_currency(gross - fee, currency_decimals),
-        vwap=None if sold <= 0.0 else gross / sold,
-        levels_used=levels_used,
-        worst_price=worst_price,
+        vwap=None if sold.quantity <= 0.0 else gross / sold.quantity,
+        levels_used=sold.levels_used,
+        worst_price=sold.worst_price,
     )
 
 
@@ -660,7 +642,7 @@ def _external_bids(
     """The bid levels by price, less our own bids at each price, in whole lots when ``lot_size`` is set."""
     quantities: dict[float, float] = {}
     for level in bids or ():
-        price = _price_key(float(level.price))
+        price = price_key(float(level.price))
         quantities[price] = quantities.get(price, 0.0) + max(0.0, float(level.quantity))
 
     removed = 0.0
@@ -682,10 +664,6 @@ def _order_signature(orders: Iterable[object]) -> tuple:
         (str(order.symbol), str(order.side.value), float(order.remaining_quantity), float(order.limit_price))
         for order in orders
     ))
-
-
-def _price_key(price: float) -> float:
-    return round(float(price), 8)
 
 
 @lru_cache(maxsize=131_072)

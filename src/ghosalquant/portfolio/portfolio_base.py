@@ -82,6 +82,11 @@ class Portfolio(Protocol):
         ...
 
     @property
+    def open_cost_by_symbol(self) -> dict[str, float]:
+        """What each open position cost, with its multiplier; negative for a short."""
+        ...
+
+    @property
     def open_trades(self) -> Iterable[Trade]:
         """The open lots, in no particular order; valuation orders them itself."""
         ...

@@ -36,10 +36,14 @@ class Contract:
     strike: float | None = None
     expiry: date | None = None
     settlement: Settlement = Settlement.PHYSICAL
+    # The share of its value a position posts as margin; 1 is fully paid.
+    initial_margin: float = 1.0
 
     def __post_init__(self) -> None:
         if self.multiplier <= 0.0:
             raise ValueError("Contract multiplier must be > 0")
+        if self.initial_margin <= 0.0:
+            raise ValueError("Contract initial_margin must be > 0")
         if self.strike is not None and self.strike <= 0.0:
             raise ValueError("Contract strike must be > 0")
         if self.right is not None and (self.strike is None or self.expiry is None):
@@ -89,16 +93,19 @@ class ContractRegistry:
 
     def __init__(self, contracts: Iterable[Contract] = ()) -> None:
         self._by_symbol = {contract.symbol: contract for contract in contracts}
+        self._resolved = dict(self._by_symbol)
 
     def __contains__(self, symbol: str) -> bool:
         return symbol in self._by_symbol
 
     def get(self, symbol: str) -> Contract:
-        contract = self._by_symbol.get(symbol)
-        return Contract.equity(symbol) if contract is None else contract
+        contract = self._resolved.get(symbol)
+        if contract is None:
+            contract = self._resolved[symbol] = Contract.equity(symbol)
+        return contract
 
     def register(self, contract: Contract) -> None:
-        self._by_symbol[contract.symbol] = contract
+        self._by_symbol[contract.symbol] = self._resolved[contract.symbol] = contract
 
     @property
     def contracts(self) -> tuple[Contract, ...]:

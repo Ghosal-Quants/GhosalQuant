@@ -1,11 +1,21 @@
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Iterable, Mapping, Protocol, Sequence
+from typing import Iterable, Protocol, Sequence
 import math
 import random
 
 from ..core import metadata_keys
-from ..core.types import Bar, BookLevel, Liquidity, MarketEvent, Order, OrderBook, PublicTrade, SignalType
+from ..core.types import (
+    Bar,
+    BookLevel,
+    Liquidity,
+    MarketEvent,
+    OpenOrderView,
+    Order,
+    OrderBook,
+    PublicTrade,
+    SignalType,
+)
 
 _EPS = 1e-12
 
@@ -30,6 +40,8 @@ class RestingOrder:
     queue_ahead_quantity: float = 0.0
     age_events: int = 0
     sweep_pending: bool = False
+    expires_at: datetime | None = None
+    _view: OpenOrderView | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def symbol(self) -> str:
@@ -38,6 +50,26 @@ class RestingOrder:
     @property
     def side(self) -> SignalType:
         return self.order.side
+
+    def view(self) -> OpenOrderView:
+        """The order as strategies and risk rules see it, built again only once it has changed."""
+        view = self._view
+        if (
+            view is None
+            or view.remaining_quantity != self.remaining_quantity
+            or view.queue_ahead_quantity != self.queue_ahead_quantity
+            or view.limit_price != self.limit_price
+        ):
+            view = self._view = OpenOrderView(
+                broker_order_id=self.broker_order_id,
+                order=self.order,
+                remaining_quantity=self.remaining_quantity,
+                submitted_at=self.submitted_at,
+                limit_price=self.limit_price,
+                liquidity=self.liquidity,
+                queue_ahead_quantity=self.queue_ahead_quantity,
+            )
+        return view
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +251,7 @@ class QueueAwareFill:
         self._displayed_keys: dict[str, set[tuple[str, str, float]]] = {}
         self._print_budget: dict[str, float] = {}
         self._print_left: dict[str, float] = {}
-        self._seen_trades: set[str] = set()
+        self._seen_trades: set[tuple[str, str]] = set()
 
     # ----- FillModel ----- #
 
@@ -228,11 +260,11 @@ class QueueAwareFill:
             self._reconcile(event)
             self._books[event.symbol] = event
         elif isinstance(event, PublicTrade):
-            if event.trade_id is not None and event.trade_id in self._seen_trades:
+            if event.trade_id is not None and (event.symbol, event.trade_id) in self._seen_trades:
                 self._print_budget[event.symbol] = self._print_left[event.symbol] = 0.0
                 return
             if event.trade_id is not None:
-                self._seen_trades.add(event.trade_id)
+                self._seen_trades.add((event.symbol, event.trade_id))
             traded = max(0.0, float(event.quantity))
             self._print_left[event.symbol] = traded
             self._print_budget[event.symbol] = self._round_lot(traded * self.public_trade_participation)
@@ -244,10 +276,12 @@ class QueueAwareFill:
         book = context.book
         if resting.liquidity is Liquidity.MAKER and self.model_queue_position:
             resting.queue_ahead_quantity = _displayed_at(book, resting.side, resting.limit_price)
-        if book is not None and book.time_stamp >= resting.submitted_at:
-            return self._against_book(resting, self.adjusted(book), aggressor=True)
-        # No quote since the order was decided, so wait for the next one.
-        resting.sweep_pending = resting.liquidity is Liquidity.TAKER
+        if book is not None:
+            book = self.adjusted(book)
+            if book.time_stamp >= resting.eligible_at:
+                return self._against_book(resting, book, aggressor=True)
+        # No quote since the order reached the venue (its latency after the decision), so wait for the next one.
+        resting.sweep_pending = resting.liquidity is Liquidity.TAKER or _crosses(resting, book)
         return ()
 
     def rests(self, resting: RestingOrder) -> bool:
@@ -289,8 +323,8 @@ class QueueAwareFill:
         if not bid_keys and not ask_keys:
             return book
         return book.replace(
-            bids=_remaining(book.symbol, "bid", book.bids, self._consumed) if bid_keys else book.bids,
-            asks=_remaining(book.symbol, "ask", book.asks, self._consumed) if ask_keys else book.asks,
+            bids=_remaining(book.bids, self._consumed_by_price(bid_keys)) if bid_keys else book.bids,
+            asks=_remaining(book.asks, self._consumed_by_price(ask_keys)) if ask_keys else book.asks,
         )
 
     # ----- Matching ----- #
@@ -328,7 +362,7 @@ class QueueAwareFill:
         return planned
 
     def _against_print(self, resting: RestingOrder, trade: PublicTrade) -> Sequence[PlannedFill]:
-        if resting.liquidity is Liquidity.TAKER or trade.time_stamp < resting.submitted_at:
+        if resting.sweep_pending or resting.liquidity is Liquidity.TAKER or trade.time_stamp < resting.submitted_at:
             return ()
         limit = resting.limit_price
         buying = resting.side is SignalType.BUY
@@ -377,6 +411,9 @@ class QueueAwareFill:
         key = (symbol, side, float(price))
         self._consumed[key] = self._consumed.get(key, 0.0) + float(quantity)
         self._consumed_keys.setdefault((symbol, side), set()).add(key)
+
+    def _consumed_by_price(self, keys: Iterable[tuple[str, str, float]]) -> dict[float, float]:
+        return {key[2]: self._consumed[key] for key in keys}
 
     def _reconcile(self, book: OrderBook) -> None:
         if not (self._consumed_keys.get((book.symbol, "bid")) or self._consumed_keys.get((book.symbol, "ask"))):
@@ -433,6 +470,13 @@ def _reaches_limit(resting: RestingOrder, price: float) -> bool:
     return price >= resting.limit_price
 
 
+def _crosses(resting: RestingOrder, book: OrderBook | None) -> bool:
+    if book is None or resting.limit_price is None:
+        return False
+    best = book.best_ask if resting.side is SignalType.BUY else book.best_bid
+    return best is not None and _reaches_limit(resting, best.price)
+
+
 def _displayed_at(book: OrderBook | None, side: SignalType, price: float | None) -> float:
     if book is None or price is None:
         return 0.0
@@ -449,22 +493,13 @@ def _displayed_by_key(book: OrderBook) -> dict[tuple[str, str, float], float]:
     return quantities
 
 
-def _remaining(
-    symbol: str,
-    side: str,
-    levels: Iterable[BookLevel],
-    consumed: Mapping[tuple[str, str, float], float],
-) -> tuple[BookLevel, ...]:
-    left: dict[tuple[str, str, float], float] = {}
+def _remaining(levels: Iterable[BookLevel], consumed: dict[float, float]) -> tuple[BookLevel, ...]:
     out: list[BookLevel] = []
     for level in levels:
-        key = (symbol, side, float(level.price))
-        budget = left.setdefault(key, consumed.get(key, 0.0))
-        quantity = float(level.quantity)
-        if budget > 0.0:
-            reduction = min(quantity, budget)
-            quantity -= reduction
-            left[key] = budget - reduction
-        if quantity > _EPS:
-            out.append(BookLevel(level.price, quantity))
+        taken = min(float(level.quantity), consumed.get(level.price, 0.0))
+        if taken > 0.0:
+            consumed[level.price] -= taken
+            level = BookLevel(level.price, float(level.quantity) - taken)
+        if level.quantity > _EPS:
+            out.append(level)
     return tuple(out)

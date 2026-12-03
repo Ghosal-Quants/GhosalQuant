@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 from pathlib import Path
 from typing import final, Iterable
 
@@ -11,6 +12,7 @@ from ..execution.sinks import SignalSink
 from ..core.contracts import ContractRegistry
 from ..core.types import Order, BacktestKPMs, EquityPoint
 from ..portfolio.basic_portfolio import BasicPortfolio
+from ..portfolio.marks import Marker, MarkPolicy
 from ..portfolio.portfolio_base import Portfolio
 from ..brokerage.broker_base import Broker
 from ..risk.builder import build_risk_manager
@@ -31,6 +33,8 @@ class Backtester:
             broker: Broker | None = None,
             config: Config | None = None,
             contracts: ContractRegistry | None = None,
+            mark_policy: Marker = MarkPolicy.MID,
+            snapshot_interval: timedelta = timedelta(seconds=1),
     ) -> None:
         self.config = config
 
@@ -48,6 +52,9 @@ class Backtester:
             portfolio = portfolio,
             broker = broker,
             contracts = contracts,
+            mark_policy = mark_policy,
+            snapshot_interval = snapshot_interval,
+            replay_observed_at = True,
         )
 
         self._portfolio = self.execution_system.portfolio

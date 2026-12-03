@@ -119,6 +119,17 @@ def test_duplicated_records_are_not_counted_twice(tmp_path):
     assert [row["index"] for row in storage.iter_stream_records(path)] == [1, 2]
 
 
+def test_a_record_copied_out_of_a_sealed_segment_is_not_counted_twice(tmp_path):
+    path = tmp_path / "stream.jsonl"
+    with storage.SegmentedParquetWriter(path) as writer:
+        writer.write({"b": 1, "a": 2.5})
+        writer.compact_now()
+    copy = storage.segments_dir_for(path) / "segment-zz.jsonl"
+    copy.write_text('{"b": 1, "a": 2.5}\n{"b": 2, "a": 2.5}\n', encoding="utf-8")
+
+    assert [row["b"] for row in storage.iter_stream_records(path)] == [1, 2]
+
+
 def test_a_tampered_segment_fails_verification(tmp_path):
     path = tmp_path / "stream.jsonl"
     segment = storage.segments_dir_for(path) / "segment-tampered.jsonl"
@@ -326,6 +337,15 @@ def test_market_events_round_trip_through_records():
         assert rebuilt == (book.replace(checksum=rebuilt.checksum) if event is book else event)
 
 
+def test_a_print_is_observed_with_a_timezone_only_if_it_has_one():
+    naive = T0.replace(tzinfo=None)
+    later = timedelta(seconds=5)
+
+    for traded, observed in ((naive, T0 + later), (T0, naive + later)):
+        record = events.public_trade_record(PublicTrade(traded, "AAPL", 1.0, 1.0), observed_at=observed)
+        assert events.public_trade_from_record(record).effective_observed_at == traded + later
+
+
 def test_book_records_capped_to_depth_rebuild_that_depth():
     book = make_book(0, 100.0)
     record = events.order_book_record(book, depth=1)
@@ -417,13 +437,61 @@ def test_prints_without_an_id_are_always_recorded(tmp_path):
         assert recorder.record(make_trade(1)) is True
 
 
+def test_prints_alike_in_everything_are_all_replayed(tmp_path):
+    with MarketEventRecorder(tmp_path) as recorder:
+        for _ in range(2):
+            recorder.record(make_trade(0))
+            recorder.record(Bar(T0, "AAPL", 100.0, 101.0, 99.0, 100.5, 10.0))
+
+    replayed = drain(RecordedDataSource(tmp_path))
+    assert [type(event) for event in replayed] == [PublicTrade, PublicTrade, Bar, Bar]
+
+
+def test_a_recorder_numbers_on_from_where_it_stopped(tmp_path):
+    for _ in range(2):
+        with PublicTradeRecorder(tmp_path) as recorder:
+            recorder.record(make_trade(0))
+
+    assert [row["event_index"] for row in storage.iter_stream_records(tmp_path / "public_trades.jsonl")] == [1, 2]
+
+
+def test_a_trade_id_belongs_to_its_symbol(tmp_path):
+    for _ in range(2):
+        with PublicTradeRecorder(tmp_path) as recorder:
+            recorder.record(make_trade(0, "1"))
+            recorder.record(make_trade(0, "1", symbol="MSFT"))
+            assert recorder.record_count == 2
+
+
+def test_an_outage_is_not_replayed_as_observations(tmp_path):
+    with OrderBookRecorder(tmp_path, max_gap_seconds=30) as recorder:
+        for second in (0, 10, 20, 3600, 3610):
+            recorder.record(make_book(second, 100.0))
+
+    replayed = drain(RecordedDataSource(tmp_path))
+    assert [(event.time_stamp - T0).total_seconds() for event in replayed] == [0, 10, 20, 3600, 3610]
+    rows = list(storage.iter_stream_records(tmp_path / "order_book_events.jsonl"))
+    assert [(row["snapshot_reason"], row["snapshot_state_changed"]) for row in rows] == [
+        ("first_seen", True), ("after_gap", False),
+    ]
+
+
+def test_the_market_event_recorder_passes_the_gap_to_its_books(tmp_path):
+    with MarketEventRecorder(tmp_path, max_gap_seconds=30) as recorder:
+        for second in (0, 3600):
+            recorder.record(make_book(second, 100.0))
+            recorder.record(make_trade(second))
+
+    assert recorder.order_books.record_count == 2
+
+
 def test_the_deduplication_window_is_bounded(tmp_path):
     with PublicTradeRecorder(tmp_path, max_tracked_trade_ids=2) as recorder:
         recorder.record_all([make_trade(index, f"t{index}") for index in range(4)])
-        assert list(recorder._seen_ids) == ["t2", "t3"]
+        assert list(recorder._seen_ids) == [("AAPL", "t2"), ("AAPL", "t3")]
 
     checkpoint = storage.read_checkpoint(tmp_path / "public_trades_state.json")
-    assert checkpoint["seen_trade_ids"] == ["t2", "t3"]
+    assert checkpoint["seen_trades"] == [["AAPL", "t2"], ["AAPL", "t3"]]
 
 
 def test_the_market_event_recorder_opens_a_stream_per_kind_used(tmp_path):
@@ -504,6 +572,20 @@ def test_a_recorded_session_replays_in_order(tmp_path):
     ) == sorted(
         (event.symbol, event.time_stamp) for event in stream if isinstance(event, OrderBook)
     )
+
+
+def test_a_print_reported_late_replays_when_it_happened(tmp_path):
+    with MarketEventRecorder(tmp_path) as recorder:
+        for second, seen in ((0, 1), (9, 10), (3, 12), (11, 12), (7, 13), (20, 20)):
+            recorder.record(make_book(seen, 100.0 + seen))
+            recorder.record(make_trade(second, str(second)), observed_at=T0 + timedelta(seconds=seen))
+
+    replayed = drain(RecordedDataSource(tmp_path))
+    stamps = [event.time_stamp for event in replayed]
+    assert stamps == sorted(stamps)
+    prints = [event for event in replayed if isinstance(event, PublicTrade)]
+    assert [event.trade_id for event in prints] == ["0", "3", "7", "9", "11", "20"]
+    assert prints[1].effective_observed_at == T0 + timedelta(seconds=12)
 
 
 def test_a_replay_can_be_narrowed_to_the_changes(tmp_path):

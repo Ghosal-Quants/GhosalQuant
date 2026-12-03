@@ -270,6 +270,9 @@ def test_own_resting_bids_are_removed_from_executable_depth():
     assert without.external_bids[0] == BookLevel(9.0, 4.0)
     assert without.executable_liquidation.gross_proceeds == pytest.approx(4 * 9.0 + 6 * 8.0)
 
+    cancelled = engine.snapshot(_at(1), portfolio=portfolio).symbols[0]
+    assert cancelled.external_bids[0] == BookLevel(9.0, 10.0)
+
 
 def test_peak_risk_equity_tracks_the_high_water_mark():
     portfolio = _portfolio([_buy("A", 10.0, 10.0)])
@@ -397,6 +400,19 @@ def test_adopting_after_trading_has_started_is_refused():
 
     with pytest.raises(RuntimeError):
         portfolio.adopt(25_000.0)
+
+
+def test_a_buy_the_broker_filled_beyond_cash_is_still_booked():
+    # A margined future fills far beyond its cash; dropping the fill would leave the portfolio flat while the broker
+    # holds the position.
+    portfolio = BasicPortfolio(init_capital=1_000.0)
+    asyncio.run(portfolio.process_fill(Fill(
+        time_stamp=_ADOPT_T0, symbol="AAPL", side=SignalType.BUY, quantity=50.0, price=100.0,
+    )))
+
+    assert portfolio.open_qty_by_symbol["AAPL"] == 50.0
+    assert portfolio.cash_balance == pytest.approx(-4_000.0)
+    assert portfolio.current_equity == pytest.approx(1_000.0)
 
 
 # ----- An execution is applied once ----- #

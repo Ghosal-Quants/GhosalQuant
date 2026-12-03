@@ -172,12 +172,13 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 |---|---|
 | Sizing | `ConfidenceSizer`, `SymbolCapitalFractionSizer`, `FractionalKellySizer`, `SignalQuantityCap` |
 | Limits | `MaxOpenPositions`, `MaxSymbolExposure`, `CashAllocationRule`, `DrawdownKillSwitch`, `CorrelationFilter`, `RegimeFilter` |
-| Venue | `IntegerQuantity`, `TickRounding` |
+| Account | `BuyingPower`, `LongOnly` |
+| Venue | `IntegerQuantity`, `TickRounding`, `PriceCollar` |
 
 ### Portfolio and valuation (`ghosalquant.portfolio`)
 - `BasicPortfolio`: signed positions, LIFO lots, commissions, de-duplication of fills by `execution_id`, and
-  `adopt()` to start from a live account's cash and positions. It refuses a buy fill it can't afford, with a
-  warning.
+  `adopt()` to start from a live account's cash and positions.
+- `FairValueMarks`: a `mark_policy` for markets that trade rarely.
 - `PortfolioValuationEngine`: marked NAV, liquidation equity into displayed bids, and a risk equity capped at cost.
 - `hedging` gives net delta and gamma per underlier and the hedge quantity; `attribution` splits a position's change
   in value into its causes.
@@ -185,10 +186,12 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 ### Contracts and options (`ghosalquant.core`)
 - `ContractRegistry` and `Contract`: multiplier, option right, strike, expiry, and cash or physical settlement.
   `settlement_fills` settles positions at expiry.
+- `depth`: a book without our own orders, what an order would take from it, and where it reaches a given depth.
 - `blackscholes` (price, greeks, implied volatility), and `VolSurface` / `Smile` built from a chain.
 
 ### Metrics (`ghosalquant.metrics`)
-- `risk_adjusted_metrics(equity_curve, init_capital=...)` for any equity curve.
+- `risk_adjusted_metrics(equity_curve, init_capital=...)` for any equity curve, net of `deposits`.
+- `markouts(fills, marks, horizons)` for what fills were worth later.
 - `evaluate_gates(metrics, spec)` for go/no-go checks on a set of metrics.
 
 ### Block strategies (`ghosalquant.blocks`)

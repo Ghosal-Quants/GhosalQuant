@@ -138,7 +138,8 @@ class StreamRecorder:
             raise RuntimeError(f"{type(self).__name__} is closed")
         self._record_count += 1
         self._records_by_symbol[symbol] = self._records_by_symbol.get(symbol, 0) + 1
-        self._writer.write(row)
+        # Numbered so that identical records are each kept.
+        self._writer.write({**row, "event_index": self._record_count})
         return self._record_count
 
     def _scan_stream(self) -> None:
@@ -161,7 +162,7 @@ class StreamRecorder:
         }
 
     def _scan(self, row: Mapping[str, Any]) -> None:
-        ...
+        self._record_count = max(self._record_count, int(row.get("event_index") or 0))
 
     def _after_scan(self) -> None:
         ...
@@ -189,14 +190,25 @@ class OrderBookRecorder(StreamRecorder):
 
     Writing every repeat of a polled book wastes space; writing only the changes loses the fact
     that it stood still. Both are kept: the repeats after a record extend its observation
-    interval, which the next record carries forward.
+    interval, which the next record carries forward. A silence longer than ``max_gap_seconds``
+    ends the interval.
     """
 
     stream_name = "order_book_events"
     checkpoint_version = 1
 
-    def __init__(self, output_dir: str | Path, *, depth: int | None = None, **options: Any) -> None:
+    def __init__(
+        self,
+        output_dir: str | Path,
+        *,
+        depth: int | None = None,
+        max_gap_seconds: float | None = None,
+        **options: Any,
+    ) -> None:
+        if max_gap_seconds is not None and max_gap_seconds <= 0:
+            raise ValueError("max_gap_seconds must be > 0 when set")
         self.depth = depth
+        self.max_gap_seconds = max_gap_seconds
         self._checksum_by_symbol: dict[str, str] = {}
         self._interval_by_symbol: dict[str, dict[str, Any]] = {}
         self._latest_by_symbol: dict[str, dict[str, Any]] = {}
@@ -208,18 +220,22 @@ class OrderBookRecorder(StreamRecorder):
         checksum = order_book_checksum(book, depth=self.depth)
         prior = self._checksum_by_symbol.get(book.symbol)
         changed = prior != checksum
-        if not changed and book.symbol in self._seen_in_session:
+        resumed = book.symbol not in self._seen_in_session
+        gapped = self._gapped(book.symbol, seen_at)
+        if not changed and not resumed and not gapped:
             self._extend_interval(book.symbol, seen_at)
             self.save_state()
             return RecordedBook(changed=False, checksum=checksum)
 
         previous_interval = self._interval_by_symbol.get(book.symbol)
         row = order_book_record(book, observed_at=seen_at, depth=self.depth)
-        row["event_index"] = self._record_count + 1
         row["recording_session_id"] = self.recording_session_id
         row["snapshot_state_changed"] = changed
         row["snapshot_reason"] = (
-            "first_seen" if prior is None else "changed" if changed else "session_start"
+            "first_seen" if prior is None
+            else "changed" if changed
+            else "session_start" if resumed
+            else "after_gap"
         )
         if previous_interval is not None:
             row["previous_snapshot_interval"] = dict(previous_interval)
@@ -234,6 +250,13 @@ class OrderBookRecorder(StreamRecorder):
         # fsyncing it per record costs more than replaying a second of stream on the next open.
         self.save_state()
         return RecordedBook(changed=changed, checksum=checksum, event_index=event_index)
+
+    def _gapped(self, symbol: str, observed_at: datetime) -> bool:
+        interval = self._interval_by_symbol.get(symbol)
+        last = None if interval is None else _parse_utc(interval.get(INTERVAL_LAST_COLUMN))
+        if self.max_gap_seconds is None or last is None:
+            return False
+        return (observed_at - last).total_seconds() > self.max_gap_seconds
 
     def _extend_interval(self, symbol: str, observed_at: datetime) -> None:
         interval = self._interval_by_symbol.get(symbol)
@@ -273,7 +296,7 @@ class OrderBookRecorder(StreamRecorder):
         if symbol and checksum:
             self._checksum_by_symbol[symbol] = checksum
             self._latest_by_symbol[symbol] = dict(row)
-        self._record_count = max(self._record_count, int(row.get("event_index") or 0))
+        super()._scan(row)
 
     def _after_scan(self) -> None:
         # The stream outranks the checkpoint; a stale interval would extend a superseded state.
@@ -314,12 +337,12 @@ class PublicTradeRecorder(StreamRecorder):
     Record public prints, dropping ones already seen.
 
     Feeds returning a rolling window repeat prints on every poll, so identified trades are
-    deduplicated against a bounded window of recent ids — unbounded, it would grow with the
+    deduplicated by symbol and id against a bounded window — unbounded, it would grow with the
     recording and be rewritten on every checkpoint. A print with no id is always recorded.
     """
 
     stream_name = "public_trades"
-    checkpoint_version = 1
+    checkpoint_version = 2
 
     def __init__(
         self,
@@ -331,11 +354,11 @@ class PublicTradeRecorder(StreamRecorder):
         if max_tracked_trade_ids <= 0:
             raise ValueError("max_tracked_trade_ids must be > 0")
         self.max_tracked_trade_ids = int(max_tracked_trade_ids)
-        self._seen_ids: OrderedDict[str, None] = OrderedDict()
+        self._seen_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
         super().__init__(output_dir, **options)
 
     def record(self, trade: PublicTrade, *, observed_at: datetime | None = None) -> bool:
-        trade_id = None if trade.trade_id is None else str(trade.trade_id)
+        trade_id = None if trade.trade_id is None else (trade.symbol, str(trade.trade_id))
         if trade_id is not None and trade_id in self._seen_ids:
             return False
         self._write(public_trade_record(trade, observed_at=observed_at), symbol=trade.symbol)
@@ -356,7 +379,7 @@ class PublicTradeRecorder(StreamRecorder):
             self.save_state(force=True)
         return RecordedTrades(new_trades=new_trades, total_trades=self._record_count)
 
-    def _remember(self, trade_id: str) -> None:
+    def _remember(self, trade_id: tuple[str, str]) -> None:
         self._seen_ids[trade_id] = None
         while len(self._seen_ids) > self.max_tracked_trade_ids:
             self._seen_ids.popitem(last=False)
@@ -364,20 +387,19 @@ class PublicTradeRecorder(StreamRecorder):
     def _restore(self, checkpoint: Mapping[str, Any]) -> None:
         super()._restore(checkpoint)
         self._seen_ids = OrderedDict(
-            (str(trade_id), None)
-            for trade_id in (checkpoint.get("seen_trade_ids") or ())
-            if trade_id is not None
+            ((str(symbol), str(trade_id)), None)
+            for symbol, trade_id in (checkpoint.get("seen_trades") or ())
         )
 
     def _scan(self, row: Mapping[str, Any]) -> None:
-        trade_id = row.get("trade_id")
-        if trade_id is not None:
-            self._remember(str(trade_id))
+        super()._scan(row)
+        if row.get("trade_id") is not None:
+            self._remember((str(row.get("symbol")), str(row["trade_id"])))
 
     def _checkpoint_payload(self) -> dict[str, Any]:
         return super()._checkpoint_payload() | {
             "max_tracked_trade_ids": self.max_tracked_trade_ids,
-            "seen_trade_ids": list(self._seen_ids),
+            "seen_trades": list(self._seen_ids),
         }
 
 
@@ -405,6 +427,7 @@ class MarketEventRecorder:
         output_dir: str | Path,
         *,
         depth: int | None = None,
+        max_gap_seconds: float | None = None,
         max_tracked_trade_ids: int = DEFAULT_MAX_TRACKED_TRADE_IDS,
         recording_session_id: str | None = None,
         **options: Any,
@@ -412,6 +435,7 @@ class MarketEventRecorder:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.depth = depth
+        self.max_gap_seconds = max_gap_seconds
         self.max_tracked_trade_ids = max_tracked_trade_ids
         self.recording_session_id = (
             str(recording_session_id) if recording_session_id is not None else uuid4().hex
@@ -444,7 +468,10 @@ class MarketEventRecorder:
     @property
     def order_books(self) -> OrderBookRecorder:
         return self._recorder(
-            ORDER_BOOK_KIND, lambda shared: OrderBookRecorder(self.output_dir, depth=self.depth, **shared)
+            ORDER_BOOK_KIND,
+            lambda shared: OrderBookRecorder(
+                self.output_dir, depth=self.depth, max_gap_seconds=self.max_gap_seconds, **shared
+            ),
         )
 
     @property
