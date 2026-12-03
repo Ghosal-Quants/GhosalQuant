@@ -13,6 +13,7 @@ from .broker_base import (
 )
 from .commissions import CommissionModel, PerShareCommission
 from .fills import FillModel, PlannedFill, RestingOrder, SimulationContext
+from ..core.contracts import ContractRegistry
 from ..core.types import Bar, Fill, Liquidity, MarketEvent, OpenOrderView, Order, OrderBook, PublicTrade, SignalType
 
 _EPS = 1e-9
@@ -35,6 +36,7 @@ class SimulatedBroker(Broker):
         fill_model: FillModel,
         *,
         commission: CommissionModel | None = None,
+        contracts: ContractRegistry | None = None,
         min_latency_ms: int = 0,
         max_latency_ms: int = 0,
         reject_probability: float = 0.0,
@@ -54,6 +56,7 @@ class SimulatedBroker(Broker):
 
         self.fill_model = fill_model
         self.commission = commission if commission is not None else PerShareCommission()
+        self.contracts = contracts if contracts is not None else ContractRegistry()
         self.min_latency_ms = min_latency_ms
         self.max_latency_ms = max(min_latency_ms, max_latency_ms)
         self.reject_probability = reject_probability
@@ -163,6 +166,7 @@ class SimulatedBroker(Broker):
                 continue
             # The realised liquidity is the model's to report; a bar model cannot know it.
             liquidity = fill.liquidity
+            unit_value = fill.price * self.contracts.get(resting.symbol).multiplier
             booked = Fill(
                 time_stamp=self._now or resting.submitted_at,
                 symbol=resting.symbol,
@@ -170,7 +174,7 @@ class SimulatedBroker(Broker):
                 quantity=fill.quantity,
                 price=fill.price,
                 broker_order_id=resting.broker_order_id,
-                commission=self.commission.charge(price=fill.price, quantity=fill.quantity, liquidity=liquidity),
+                commission=self.commission.charge(price=unit_value, quantity=fill.quantity, liquidity=liquidity),
                 liquidity=liquidity,
             )
             self._pending_fills.append(booked)

@@ -829,7 +829,8 @@ Simulation is one broker plus a pluggable market model. `SimulatedBroker`
 latency, rejection, the working-order registry, time-to-live expiry, cancellation, commission and
 fill delivery — and delegates "what does this resting order fill against this event?" to a
 `FillModel` (`ghosalquant.brokerage.fills`). Commission is likewise a model:
-`PerShareCommission` or `MakerTakerCommission` (`ghosalquant.brokerage.commissions`).
+`PerShareCommission` or `MakerTakerCommission` (`ghosalquant.brokerage.commissions`), charged on
+notional that includes a contract's multiplier when the broker has the `ContractRegistry`.
 
 ```python
 SimulatedBroker(
