@@ -144,14 +144,16 @@ def iter_rehydrated_records(rows: Iterable[Mapping[str, Any]]) -> Iterator[dict[
     for row in rows:
         base = dict(row)
         original = _utc_or_none(base.get("observed_at"))
+        clocks: list[tuple[str, Any, datetime]] | None = None
         for index, observed_at in enumerate(iter_interval_observation_times(base)):
             if original is None:
                 original = observed_at
-            hydrated = (
-                dict(base)
-                if observed_at == original
-                else _shift_clocks(base, observed_at - original)
-            )
+            hydrated = dict(base)
+            if observed_at != original:
+                if clocks is None:
+                    clocks = _clocks(base)
+                delta = observed_at - original
+                hydrated.update((key, _like(value, at + delta)) for key, value, at in clocks)
             hydrated["observed_at"] = observed_at
             hydrated["synthetic_observation"] = index > 0
             hydrated["synthetic_observation_index"] = index
@@ -164,15 +166,12 @@ def iter_rehydrated_records(rows: Iterable[Mapping[str, Any]]) -> Iterator[dict[
             yield hydrated
 
 
-def _shift_clocks(row: Mapping[str, Any], delta: timedelta) -> dict[str, Any]:
-    shifted = dict(row)
-    for key, value in tuple(shifted.items()):
-        if str(key).lower() not in CLOCK_FIELDS:
-            continue
-        parsed = _utc_or_none(value)
-        if parsed is not None:
-            shifted[key] = _like(value, parsed + delta)
-    return shifted
+def _clocks(row: Mapping[str, Any]) -> list[tuple[str, Any, datetime]]:
+    return [
+        (key, value, parsed)
+        for key, value in row.items()
+        if str(key).lower() in CLOCK_FIELDS and (parsed := _utc_or_none(value)) is not None
+    ]
 
 
 def _like(original: Any, value: datetime) -> Any:
