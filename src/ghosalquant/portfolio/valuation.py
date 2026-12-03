@@ -5,6 +5,7 @@ from functools import lru_cache
 import math
 from typing import Iterable, Mapping
 
+from ..core.depth import price_key, sweep_levels
 from ..core.types import BookLevel, OrderBook, SignalType
 from .lots import LotLadder, lot_ladders
 
@@ -364,7 +365,7 @@ class PortfolioValuationEngine:
         for order in orders:
             if getattr(order, "side", None) is not SignalType.BUY:
                 continue
-            key = (str(order.symbol), _price_key(float(order.limit_price)))
+            key = (str(order.symbol), price_key(float(order.limit_price)))
             own[key] = own.get(key, 0.0) + max(0.0, float(order.remaining_quantity))
         by_symbol: dict[str, list[tuple[float, float]]] = {}
         for (symbol, price), quantity in own.items():
@@ -478,7 +479,7 @@ def value_portfolio(
         for order in open_orders:
             if getattr(order, "side", None) is not SignalType.BUY:
                 continue
-            key = (str(order.symbol), _price_key(float(order.limit_price)))
+            key = (str(order.symbol), price_key(float(order.limit_price)))
             own[key] = own.get(key, 0.0) + max(0.0, float(order.remaining_quantity))
 
     values: list[SymbolValuation] = []
@@ -615,35 +616,17 @@ def _liquidate_cached(
     taker_fee_bps: float,
     currency_decimals: int,
 ) -> DepthLiquidation:
-    remaining = max(0.0, quantity)
-    gross = 0.0
-    sold = 0.0
-    levels_used = 0
-    worst_price: float | None = None
-    for level in bids:
-        available = max(0.0, float(level.quantity))
-        if available <= 0.0:
-            continue
-        take = min(remaining, available)
-        if take <= 0.0:
-            break
-        gross += take * float(level.price)
-        sold += take
-        remaining -= take
-        levels_used += 1
-        worst_price = float(level.price)
-        if remaining <= 1e-12:
-            break
-    gross = _round_currency(gross, currency_decimals)
+    sold = sweep_levels(bids, quantity)
+    gross = _round_currency(sold.notional, currency_decimals)
     fee = _round_currency(gross * taker_fee_bps / 10_000.0, currency_decimals)
     return DepthLiquidation(
-        sellable_quantity=sold,
+        sellable_quantity=sold.quantity,
         gross_proceeds=gross,
         exit_fee=fee,
         net_proceeds=_round_currency(gross - fee, currency_decimals),
-        vwap=None if sold <= 0.0 else gross / sold,
-        levels_used=levels_used,
-        worst_price=worst_price,
+        vwap=None if sold.quantity <= 0.0 else gross / sold.quantity,
+        levels_used=sold.levels_used,
+        worst_price=sold.worst_price,
     )
 
 
@@ -660,7 +643,7 @@ def _external_bids(
     """The bid levels by price, less our own bids at each price, in whole lots when ``lot_size`` is set."""
     quantities: dict[float, float] = {}
     for level in bids or ():
-        price = _price_key(float(level.price))
+        price = price_key(float(level.price))
         quantities[price] = quantities.get(price, 0.0) + max(0.0, float(level.quantity))
 
     removed = 0.0
@@ -682,10 +665,6 @@ def _order_signature(orders: Iterable[object]) -> tuple:
         (str(order.symbol), str(order.side.value), float(order.remaining_quantity), float(order.limit_price))
         for order in orders
     ))
-
-
-def _price_key(price: float) -> float:
-    return round(float(price), 8)
 
 
 @lru_cache(maxsize=131_072)
