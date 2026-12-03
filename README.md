@@ -188,7 +188,8 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 - `blackscholes` (price, greeks, implied volatility), and `VolSurface` / `Smile` built from a chain.
 
 ### Metrics (`ghosalquant.metrics`)
-- `risk_adjusted_metrics(equity_curve, init_capital=...)` for any equity curve.
+- `risk_adjusted_metrics(equity_curve, init_capital=...)` for any equity curve, net of `deposits`.
+- `markouts(fills, marks, horizons)` for what fills were worth later.
 - `evaluate_gates(metrics, spec)` for go/no-go checks on a set of metrics.
 
 ### Recording and state

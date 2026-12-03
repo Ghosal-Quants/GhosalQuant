@@ -1,4 +1,5 @@
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timezone
 from typing import Any, Iterable
 import math
 
@@ -10,6 +11,7 @@ def risk_adjusted_metrics(
     *,
     init_capital: float = 0.0,
     risk_free_rate: float = 0.0,
+    deposits: Iterable[tuple[datetime, float]] = (),
     timestamp_column: str = "time_stamp",
     equity_column: str = "equity",
 ) -> dict[str, float | int | None]:
@@ -20,7 +22,8 @@ def risk_adjusted_metrics(
     ``pandas.DataFrame`` with the named columns. The curve does not have to be evenly spaced:
     periods per year are inferred from elapsed time, so an event-driven curve annualises
     correctly. ``risk_free_rate`` is annual. Ratios that are not meaningful for the supplied path
-    return ``None`` rather than an artificial infinity.
+    return ``None`` rather than an artificial infinity. ``deposits`` (withdrawals negative) are left
+    out of the returns.
     """
     stamps, equity = _normalise(
         equity_curve,
@@ -28,6 +31,9 @@ def risk_adjusted_metrics(
         timestamp_column=timestamp_column,
         equity_column=equity_column,
     )
+    deposits = sorted((_as_utc(at), amount) for at, amount in deposits)
+    if deposits:
+        equity = _without_deposits(stamps, equity, deposits)
 
     returns: list[float] = []
     for previous, current in zip(equity, equity[1:]):
@@ -156,12 +162,37 @@ def _normalise_frame(frame: Any, *, timestamp_column: str, equity_column: str):
     return stamps, [float(value) for value in curve[equity_column]]
 
 
+def _without_deposits(
+    stamps: list[datetime | None], equity: list[float], deposits: list[tuple[datetime, float]]
+) -> list[float]:
+    """The curve with the deposits taken out."""
+    if any(stamp is None or _is_nat(stamp) for stamp in stamps):
+        raise ValueError("deposits need a time stamp on every point")
+    stamps = [_as_utc(stamp) for stamp in stamps]
+    adjusted = [value for value in equity if value > 0.0][:1] or equity[:1]
+    pending = deque(deposit for deposit in deposits if stamps and deposit[0] > stamps[0])
+    for stamp, previous, current in zip(stamps[1:], equity, equity[1:]):
+        deposited = 0.0
+        while pending and pending[0][0] <= stamp:
+            deposited += pending.popleft()[1]
+        if previous > 0.0:
+            growth = (current - deposited) / previous
+        else:
+            growth = current / deposited if deposited > 0.0 else 1.0
+        adjusted.append(adjusted[-1] * growth)
+    return adjusted
+
+
 def _elapsed_seconds(stamps: list[datetime | None]) -> float | None:
     present = [stamp for stamp in stamps if stamp is not None and not _is_nat(stamp)]
     if len(present) < 2:
         return None
     seconds = (present[-1] - present[0]).total_seconds()
     return seconds if math.isfinite(seconds) and seconds > 0.0 else None
+
+
+def _as_utc(stamp: datetime) -> datetime:
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
 
 
 def _is_nat(value: Any) -> bool:
