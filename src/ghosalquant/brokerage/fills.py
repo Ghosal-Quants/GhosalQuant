@@ -219,7 +219,7 @@ class QueueAwareFill:
         self._displayed_keys: dict[str, set[tuple[str, str, float]]] = {}
         self._print_budget: dict[str, float] = {}
         self._print_left: dict[str, float] = {}
-        self._seen_trades: set[str] = set()
+        self._seen_trades: set[tuple[str, str]] = set()
 
     # ----- FillModel ----- #
 
@@ -228,11 +228,11 @@ class QueueAwareFill:
             self._reconcile(event)
             self._books[event.symbol] = event
         elif isinstance(event, PublicTrade):
-            if event.trade_id is not None and event.trade_id in self._seen_trades:
+            if event.trade_id is not None and (event.symbol, event.trade_id) in self._seen_trades:
                 self._print_budget[event.symbol] = self._print_left[event.symbol] = 0.0
                 return
             if event.trade_id is not None:
-                self._seen_trades.add(event.trade_id)
+                self._seen_trades.add((event.symbol, event.trade_id))
             traded = max(0.0, float(event.quantity))
             self._print_left[event.symbol] = traded
             self._print_budget[event.symbol] = self._round_lot(traded * self.public_trade_participation)

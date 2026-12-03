@@ -207,6 +207,16 @@ def test_duplicate_trade_ids_are_ignored():
     assert sum(f.quantity for f in broker.get_fills()) == 2.0
 
 
+def test_a_trade_id_belongs_to_its_symbol():
+    broker = _broker()
+    broker.on_order_book(_book(0, [(10.0, 0.5)], [(11.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 1.0, 10.5))
+    broker.on_public_trade(_trade(1, 10.0, 5.0, trade_id="1", symbol="OTHER"))
+    broker.on_public_trade(_trade(1, 10.0, 5.0, trade_id="1"))
+
+    assert [fill.quantity for fill in broker.get_fills()] == [1.0]
+
+
 def test_a_duplicate_print_does_not_advance_the_queue():
     broker = _broker()
     broker.on_order_book(_book(0, [(100.0, 5)], [(101.0, 5)]))
