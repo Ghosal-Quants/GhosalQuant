@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -28,6 +29,7 @@ from ..portfolio.portfolio_base import Portfolio
 from ..portfolio.marks import MarkPolicy, mark_from_book, mark_from_trade
 from ..brokerage.broker_base import Broker
 from ..brokerage.open_orders import OpenOrderQueries
+from ..state.atomic import canonical_json
 from ..state.event_store import EventStore
 
 logger = logging.getLogger(__name__)
@@ -105,6 +107,7 @@ class ExecutionSystem:
         self.mark_policy = mark_policy
         self.snapshot_interval = snapshot_interval
         self.journal = journal
+        self._unidentified: Counter[str] = Counter()
         self.contracts = contracts if contracts is not None else ContractRegistry()
         self.settlement_time = settlement_time
 
@@ -184,9 +187,7 @@ class ExecutionSystem:
         if not fills:
             return
         for fill in fills:
-            if self.journal is not None and not self.journal.record(
-                "fill", _fill_payload(fill), observed_at=fill.time_stamp
-            ):
+            if not self._journalled("fill", _fill_payload(fill), fill.time_stamp):
                 continue
             await self.portfolio.process_fill(fill)
             self._drop_replacement_after(fill)
@@ -199,13 +200,24 @@ class ExecutionSystem:
         if not flows:
             return
         for flow in flows:
-            if self.journal is not None and not self.journal.record(
-                "cash_flow", _cash_flow_payload(flow), observed_at=flow.time_stamp
-            ):
+            if not self._journalled("cash_flow", _cash_flow_payload(flow), flow.time_stamp):
                 continue
             await self.portfolio.process_cash_flow(flow)
         if self.journal is not None:
             self.journal.commit()
+
+    def _journalled(self, event_type: str, payload: dict, at: datetime) -> bool:
+        """Journal what is about to be booked. ``False`` means an earlier run already booked it."""
+        if self.journal is None:
+            return True
+        if payload.get("execution_id") is None:
+            # Numbered so that identical records are each kept, and a later run numbers them alike.
+            key = event_type + canonical_json(payload)
+            occurrence = self._unidentified[key]
+            self._unidentified[key] += 1
+            if occurrence:
+                payload["occurrence"] = occurrence
+        return self.journal.record(event_type, payload, observed_at=at)
 
     async def _settle_expiries(self, until: datetime) -> None:
         """
