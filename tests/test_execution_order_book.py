@@ -571,11 +571,11 @@ def test_bars_still_snapshot_every_bar_and_feed_price_history():
     bars = [_bar(second, 100.0 + second) for second in range(5)]
     rule = PassThroughRule()
 
-    class BuyOnLast(Strategy):
+    class BuyOnTheLastTwo(Strategy):
         def on_start(self): ...
         def on_end(self): ...
         def on_market_data(self, bar):
-            if bar.close == 104.0:
+            if bar.close >= 103.0:
                 return Signal(time_stamp=bar.time_stamp, symbol=bar.symbol, signal_type=SignalType.BUY,
                               ref_price=bar.close, quantity=1.0)
             return None
@@ -583,7 +583,7 @@ def test_bars_still_snapshot_every_bar_and_feed_price_history():
     portfolio = BasicPortfolio(init_capital=1_000.0)
     execution = ExecutionSystem(
         data_src=ListDataSource(bars),
-        strategy=BuyOnLast(),
+        strategy=BuyOnTheLastTwo(),
         risk_manager=RiskManager(rules=[rule]),
         portfolio=portfolio,
         broker=_bar_broker(),
@@ -592,7 +592,8 @@ def test_bars_still_snapshot_every_bar_and_feed_price_history():
     _run(execution)
 
     assert len(list(portfolio.equity_curve)) == 5
-    assert rule.contexts[0].price_history == {"TEST": [100.0, 101.0, 102.0, 103.0, 104.0]}
+    assert rule.contexts[0].price_history == {"TEST": [100.0, 101.0, 102.0, 103.0]}
+    assert rule.contexts[1].price_history == {"TEST": [100.0, 101.0, 102.0, 103.0, 104.0]}
 
 
 # ----- Time-to-live expiry runs off the clock ----- #

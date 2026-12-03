@@ -312,7 +312,7 @@ class RiskContext:
     peak_equity: float | None = None
     current_equity: float | None = None
     cash: float | None = None
-    price_history: dict[str, list[float]] | None = None
+    price_history: Mapping[str, list[float]] | None = None
     open_orders: tuple[OpenOrderView, ...] = ()
     contracts: ContractRegistry
     last_prices: dict[str, float]
