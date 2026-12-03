@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 from ..core.contracts import ContractRegistry
 from ..core.types import Liquidity, OpenOrderView, SignalType
@@ -60,7 +60,7 @@ class RiskContext:
     peak_equity: float | None = None
     current_equity: float | None = None
     cash: float | None = None
-    price_history: dict[str, list[float]] | None = None # recent close prices per symbol
+    price_history: Mapping[str, list[float]] | None = None # recent close prices per symbol
     open_orders: tuple[OpenOrderView, ...] = ()
     contracts: ContractRegistry = field(default_factory=ContractRegistry)
     last_prices: dict[str, float] = field(default_factory=dict)

@@ -6,6 +6,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from typing import Iterator, Mapping
 
 from ..core import metadata_keys
 from ..core.contracts import ContractRegistry, settlement_fills
@@ -105,6 +106,25 @@ class _LazyContexts:
         if self._strategy is None:
             self._strategy = self._system._build_strategy_context(self._symbol, self.risk)
         return self._strategy
+
+
+class _PriceHistory(Mapping[str, list[float]]):
+    """The closes recorded so far, each symbol's copied when it is asked for."""
+
+    __slots__ = ("_prices", "_lengths")
+
+    def __init__(self, prices: dict[str, list[float]]) -> None:
+        self._prices = prices
+        self._lengths = {symbol: len(closes) for symbol, closes in prices.items()}
+
+    def __getitem__(self, symbol: str) -> list[float]:
+        return self._prices[symbol][:self._lengths[symbol]]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._lengths)
+
+    def __len__(self) -> int:
+        return len(self._lengths)
 
 
 class ExecutionSystem:
@@ -285,14 +305,18 @@ class ExecutionSystem:
         """
         if self.portfolio is None:
             return
+        expired = [
+            (contract, quantity)
+            for symbol, quantity in self.portfolio.open_qty_by_symbol.items()
+            if (contract := self.contracts.get(symbol)).expiry is not None and self._expired(contract.expiry, until)
+        ]
+        if not expired:
+            return
         prices = self.portfolio.last_prices
-        for symbol, quantity in list(self.portfolio.open_qty_by_symbol.items()):
-            contract = self.contracts.get(symbol)
-            if contract.expiry is None or not self._expired(contract.expiry, until):
-                continue
+        for contract, quantity in expired:
             price = prices.get(contract.underlier)
             if price is None:
-                logger.warning("Cannot settle %s: no price for %s", symbol, contract.underlier)
+                logger.warning("Cannot settle %s: no price for %s", contract.symbol, contract.underlier)
                 continue
             await self._apply_fills(settlement_fills(contract, quantity, price, at=until))
 
@@ -419,12 +443,14 @@ class ExecutionSystem:
             return
         # Only orders resting when the advance began are announced: a replacement carrying a stale
         # timestamp is due the moment it rests, and announcing it would loop.
-        announce = set(self._open_orders_by_id())
+        announce: set[str] | None = None
         while True:
             expires_at = self.broker.next_order_expiry_at()
             if expires_at is None or expires_at > until:
                 return
             resting = self._open_orders_by_id()
+            if announce is None:
+                announce = set(resting)
             expired = self.broker.expire_orders(now=expires_at)
             if not expired:
                 return
@@ -594,10 +620,7 @@ class ExecutionSystem:
             peak_equity=peak_equity,
             current_equity=equity,
             cash=cash,
-            price_history=(
-                {symbol: list(prices) for symbol, prices in self._price_history.items()}
-                if self._price_history else None
-            ),
+            price_history=_PriceHistory(self._price_history) if self._price_history else None,
             open_orders=self._committed_orders(),
             contracts=self.contracts,
             last_prices=last_prices,
