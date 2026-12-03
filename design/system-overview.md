@@ -1121,6 +1121,7 @@ await ExecutionSystem(replay, strategy, portfolio=portfolio, risk_manager=risk, 
 ```
 `RecordingDataSource` yields exactly the events it records, so the live run is unaffected. `RecordedDataSource`
 merges the recorded streams back into one time-ordered stream, narrowed by `kinds`, `symbols`, `start` and `end`.
+Prints replay when they traded, so run it with `replay_observed_at=True` (§1.1).
 
 Books are stored only when they change, but a replay puts the repeats back by default, so a strategy is woken as
 often as it was live. A strategy that pulls its quote after thirty stale seconds needs a tick during those seconds

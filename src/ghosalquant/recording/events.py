@@ -40,6 +40,14 @@ def market_event_record(event: MarketEvent, *, observed_at: datetime | None = No
             raise RecordFormatError(f"Cannot record {type(event).__name__}")
 
 
+def event_time_from_record(row: Mapping[str, Any]) -> datetime:
+    for field in ("time_stamp", "observed_at"):
+        parsed = _time_or_none(row.get(field))
+        if parsed is not None:
+            return parsed
+    raise RecordFormatError("Record has no usable time_stamp or observed_at")
+
+
 def market_event_from_record(row: Mapping[str, Any]) -> MarketEvent:
     kind = str(row.get("kind") or "")
     builder = _BUILDERS.get(kind)
@@ -80,7 +88,7 @@ def order_book_record(book: OrderBook, *, observed_at: datetime | None = None, d
 
 def order_book_from_record(row: Mapping[str, Any]) -> OrderBook:
     return OrderBook(
-        time_stamp=_time(row, "time_stamp", "observed_at"),
+        time_stamp=event_time_from_record(row),
         symbol=str(row["symbol"]),
         bids=tuple(_level(level) for level in row.get("bids") or ()),
         asks=tuple(_level(level) for level in row.get("asks") or ()),
@@ -118,8 +126,10 @@ def public_trade_record(trade: PublicTrade, *, observed_at: datetime | None = No
 
 
 def public_trade_from_record(row: Mapping[str, Any]) -> PublicTrade:
-    time_stamp = _time(row, "time_stamp", "observed_at")
+    time_stamp = event_time_from_record(row)
     observed_at = _time_or_none(row.get("observed_at"))
+    if observed_at is not None:
+        observed_at = _zoned_like(time_stamp, observed_at)
     aggressor = row.get("aggressor")
     return PublicTrade(
         time_stamp=time_stamp,
@@ -128,7 +138,7 @@ def public_trade_from_record(row: Mapping[str, Any]) -> PublicTrade:
         quantity=float(row["quantity"]),
         trade_id=None if row.get("trade_id") is None else str(row["trade_id"]),
         aggressor=None if aggressor is None else SignalType(str(aggressor).upper()),
-        observed_at=None if observed_at is None or observed_at == time_stamp else observed_at,
+        observed_at=None if observed_at == time_stamp else observed_at,
     )
 
 
@@ -150,7 +160,7 @@ def bar_record(bar: Bar, *, observed_at: datetime | None = None) -> dict[str, An
 
 def bar_from_record(row: Mapping[str, Any]) -> Bar:
     return Bar(
-        time_stamp=_time(row, "time_stamp", "observed_at"),
+        time_stamp=event_time_from_record(row),
         symbol=str(row["symbol"]),
         open=float(row["open"]),
         high=float(row["high"]),
@@ -172,14 +182,6 @@ def _level(value: Any) -> BookLevel:
     return BookLevel(price=float(price), quantity=float(quantity))
 
 
-def _time(row: Mapping[str, Any], *fields: str) -> datetime:
-    for field in fields:
-        parsed = _time_or_none(row.get(field))
-        if parsed is not None:
-            return parsed
-    raise RecordFormatError(f"Record has no usable timestamp in {fields}")
-
-
 def _time_or_none(value: Any) -> datetime | None:
     if value is None:
         return None
@@ -189,6 +191,15 @@ def _time_or_none(value: Any) -> datetime | None:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _zoned_like(other: datetime, value: datetime) -> datetime:
+    """``value`` with a timezone only if ``other`` has one. A time without one is in UTC."""
+    if (value.tzinfo is None) == (other.tzinfo is None):
+        return value
+    if other.tzinfo is None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.replace(tzinfo=timezone.utc)
 
 
 def _iso(value: datetime) -> str:
