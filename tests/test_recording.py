@@ -326,6 +326,15 @@ def test_market_events_round_trip_through_records():
         assert rebuilt == (book.replace(checksum=rebuilt.checksum) if event is book else event)
 
 
+def test_a_print_is_observed_with_a_timezone_only_if_it_has_one():
+    naive = T0.replace(tzinfo=None)
+    later = timedelta(seconds=5)
+
+    for traded, observed in ((naive, T0 + later), (T0, naive + later)):
+        record = events.public_trade_record(PublicTrade(traded, "AAPL", 1.0, 1.0), observed_at=observed)
+        assert events.public_trade_from_record(record).effective_observed_at == traded + later
+
+
 def test_book_records_capped_to_depth_rebuild_that_depth():
     book = make_book(0, 100.0)
     record = events.order_book_record(book, depth=1)
@@ -552,6 +561,20 @@ def test_a_recorded_session_replays_in_order(tmp_path):
     ) == sorted(
         (event.symbol, event.time_stamp) for event in stream if isinstance(event, OrderBook)
     )
+
+
+def test_a_print_reported_late_replays_when_it_happened(tmp_path):
+    with MarketEventRecorder(tmp_path) as recorder:
+        for second, seen in ((0, 1), (9, 10), (3, 12), (11, 12), (7, 13), (20, 20)):
+            recorder.record(make_book(seen, 100.0 + seen))
+            recorder.record(make_trade(second, str(second)), observed_at=T0 + timedelta(seconds=seen))
+
+    replayed = drain(RecordedDataSource(tmp_path))
+    stamps = [event.time_stamp for event in replayed]
+    assert stamps == sorted(stamps)
+    prints = [event for event in replayed if isinstance(event, PublicTrade)]
+    assert [event.trade_id for event in prints] == ["0", "3", "7", "9", "11", "20"]
+    assert prints[1].effective_observed_at == T0 + timedelta(seconds=12)
 
 
 def test_a_replay_can_be_narrowed_to_the_changes(tmp_path):

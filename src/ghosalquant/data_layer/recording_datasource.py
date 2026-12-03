@@ -1,11 +1,17 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
 from typing import Any, AsyncIterable, Iterable, Iterator, Mapping
 import heapq
 
 from ..core.types import MarketEvent
-from ..recording.events import BAR_KIND, ORDER_BOOK_KIND, PUBLIC_TRADE_KIND, market_event_from_record
+from ..recording.events import (
+    BAR_KIND,
+    ORDER_BOOK_KIND,
+    PUBLIC_TRADE_KIND,
+    event_time_from_record,
+    market_event_from_record,
+)
 from ..recording.intervals import (
     INTERVAL_COUNT_COLUMN,
     INTERVAL_FIRST_COLUMN,
@@ -59,6 +65,7 @@ class RecordedDataSource(DataSource):
 
     A replay drives a strategy the same way the live session did, except that a reconstructed
     observation reports ``sequence`` as ``None``: reusing the last number would break a gap check.
+    Prints replay when they traded, so run it with ``ExecutionSystem(replay_observed_at=True)``.
     """
 
     def __init__(
@@ -130,17 +137,31 @@ class _RecordedStream(DataSource):
         self._intervals = intervals
 
     async def __aiter__(self) -> AsyncIterable[MarketEvent]:
-        rows = self._plain_rows() if self._intervals is None else self._rehydrated_rows()
+        rows = self._rows_by_event_time() if self._intervals is None else self._rehydrated_rows()
         for row in rows:
             event = market_event_from_record(row)
             if not _within(event.time_stamp, self._owner.start, self._owner.end):
                 continue
             yield event
 
-    def _plain_rows(self) -> Iterator[dict[str, Any]]:
+    def _rows(self) -> Iterator[dict[str, Any]]:
         for row in iter_stream_records(self._path):
-            if self._keeps(row):
+            if self._symbols is None or str(row.get("symbol")) in self._symbols:
                 yield row
+
+    def _rows_by_event_time(self) -> Iterator[dict[str, Any]]:
+        """The rows in event order. A print reported late was recorded after events that followed it."""
+        delay = _longest_delay(self._rows())
+        held: list[tuple[datetime, int, dict[str, Any]]] = []
+        latest: datetime | None = None
+        for index, row in enumerate(self._rows()):
+            at = _as_utc(event_time_from_record(row))
+            latest = at if latest is None else max(latest, at)
+            heapq.heappush(held, (at, index, row))
+            while held and held[0][0] <= latest - delay:
+                yield heapq.heappop(held)[2]
+        while held:
+            yield heapq.heappop(held)[2]
 
     def _rehydrated_rows(self) -> Iterator[dict[str, Any]]:
         """
@@ -170,17 +191,23 @@ class _RecordedStream(DataSource):
                 yield row
                 advance(cursor)
 
-        for record in iter_stream_records(self._path):
-            if not self._keeps(record):
-                continue
+        for record in self._rows():
             yield from release(_record_time(record))
             interval = self._intervals.get(int(record.get("event_index") or 0))
             expanded = record if interval is None else dict(record) | dict(interval)
             advance(iter_rehydrated_records([expanded]))
         yield from release(None)
 
-    def _keeps(self, row: Mapping[str, Any]) -> bool:
-        return self._symbols is None or str(row.get("symbol")) in self._symbols
+
+def _longest_delay(rows: Iterable[Mapping[str, Any]]) -> timedelta:
+    """The furthest a row goes back in time from one before it."""
+    delay = timedelta(0)
+    latest: datetime | None = None
+    for row in rows:
+        at = _as_utc(event_time_from_record(row))
+        latest = at if latest is None else max(latest, at)
+        delay = max(delay, latest - at)
+    return delay
 
 
 def _interval_index(recording_dir: Path, path: Path) -> dict[int, dict[str, Any]]:
