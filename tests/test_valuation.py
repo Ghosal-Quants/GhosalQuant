@@ -270,6 +270,9 @@ def test_own_resting_bids_are_removed_from_executable_depth():
     assert without.external_bids[0] == BookLevel(9.0, 4.0)
     assert without.executable_liquidation.gross_proceeds == pytest.approx(4 * 9.0 + 6 * 8.0)
 
+    cancelled = engine.snapshot(_at(1), portfolio=portfolio).symbols[0]
+    assert cancelled.external_bids[0] == BookLevel(9.0, 10.0)
+
 
 def test_peak_risk_equity_tracks_the_high_water_mark():
     portfolio = _portfolio([_buy("A", 10.0, 10.0)])
