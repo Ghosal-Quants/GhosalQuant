@@ -71,6 +71,10 @@ class Broker(ABC):
         """Consume a public print before fills are collected. Live brokers can ignore this hook."""
         return None
 
+    def on_time(self, now: datetime) -> None:
+        """Advance market time without an event. Live brokers can ignore this hook."""
+        return None
+
     def on_market_event(self, event: MarketEvent) -> MarketEvent:
         """Route a market event to the matching hook and return what the strategy should see."""
         match event:

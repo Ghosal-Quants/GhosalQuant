@@ -8,7 +8,7 @@ from ghosalquant.brokerage.ibkr import IBKRBroker
 from ghosalquant.brokerage.order_book_sim import OrderBookSimBroker
 from ghosalquant.brokerage.simulation import SimulatedBroker
 from ghosalquant.core.contracts import Contract, ContractRegistry
-from ghosalquant.core.types import Bar, BookLevel, Liquidity, OrderBook, Signal, SignalType
+from ghosalquant.core.types import Bar, BookLevel, Liquidity, OrderBook, PublicTrade, Signal, SignalType
 from ghosalquant.data_layer.list_datasource import ListDataSource
 from ghosalquant.execution.execution_system import ExecutionSystem
 from ghosalquant.execution.strategy_base import OrderBookStrategy
@@ -61,6 +61,9 @@ class Scripted(OrderBookStrategy):
     def on_order_book(self, book, context=None):
         self.calls.append("book")
         return self._next()
+
+    def on_public_trade(self, trade, context=None):
+        self.calls.append("print")
 
     def on_order_accepted(self, order, broker_order_id) -> None:
         self.calls.append("accepted")
@@ -160,6 +163,86 @@ def test_a_ladder_is_capped_alike_in_simulation_and_live(broker):
     assert [(price, pytest.approx(quantity)) for _, price, quantity in strategy.resting[1]] == [
         (98.0, 10.0), (99.0, 10.0),
     ]
+
+
+# ----- Prints a feed reports late ----- #
+
+def _late_print(seconds: float, observed: float, price: float = 9.0) -> PublicTrade:
+    return PublicTrade(_at(seconds), "X", price, 5.0, observed_at=_at(observed))
+
+
+def test_a_late_print_fills_orders_when_it_traded_and_is_seen_when_it_was_reported():
+    strategy, portfolio, _ = _run(
+        [_book(0, size=0.5), _late_print(1, observed=3), _book(2, size=0.5), _book(4, size=0.5)],
+        {0: [_signal(BUY, 9.0, 1.0, liquidity=Liquidity.MAKER)]},
+        replay_observed_at=True,
+    )
+
+    assert strategy.calls == ["book", "accepted", "fill", "book", "print", "book"]
+
+
+def test_a_late_print_marks_the_portfolio_only_once_reported():
+    class Marks(BasicPortfolio):
+        def __init__(self) -> None:
+            super().__init__(1_000.0)
+            self.marked = []
+
+        def mark(self, symbol, price, time_stamp) -> None:
+            self.marked.append((price, time_stamp))
+            super().mark(symbol, price, time_stamp)
+
+    portfolio = Marks()
+    asyncio.run(ExecutionSystem(
+        ListDataSource([_book(0), _late_print(1, observed=3, price=20.0), _book(2), _book(4)]), Scripted(),
+        risk_manager=RiskManager(rules=[]), portfolio=portfolio, broker=SimulatedBroker(QueueAwareFill()),
+        replay_observed_at=True,
+    ).run())
+
+    assert portfolio.marked == [(9.5, _at(0)), (9.5, _at(2)), (20.0, _at(3)), (9.5, _at(4))]
+
+
+def test_a_print_is_delivered_at_once_unless_replaying():
+    strategy, _, _ = _run([_book(0), _late_print(1, observed=3), _book(2)])
+
+    assert strategy.calls == ["book", "print", "book"]
+
+
+def test_an_order_sent_on_a_late_print_trades_on_the_next_quote():
+    class BuyOnPrint(Scripted):
+        def on_public_trade(self, trade, context=None):
+            return _signal(BUY, 10.0, 1.0, at=3)
+
+    _, portfolio, _ = _run(
+        [_book(0), _late_print(1, observed=3), _book(2), _book(4)], strategy=BuyOnPrint(), replay_observed_at=True,
+    )
+
+    stamps = [point.time_stamp for point in portfolio.equity_curve]
+    assert stamps == sorted(stamps)
+    assert [trade.open_time for trade in portfolio.open_trades] == [_at(4)]
+
+
+@pytest.mark.parametrize(("latency_ms", "opened"), [(0, 4), (2_000, 5)])
+def test_an_order_stamped_with_a_late_prints_time_is_sent_once_it_was_reported(latency_ms, opened):
+    class BuyOnPrint(Scripted):
+        def on_public_trade(self, trade, context=None):
+            return Signal(trade.time_stamp, "X", BUY, 10.0, quantity=1.0, limit_price=10.0, liquidity=Liquidity.TAKER)
+
+    portfolio = BasicPortfolio(1_000.0)
+    asyncio.run(ExecutionSystem(
+        ListDataSource([_book(0), _late_print(1, observed=3), _book(2), _book(4), _book(5)]), BuyOnPrint(),
+        risk_manager=RiskManager(rules=[]), portfolio=portfolio, replay_observed_at=True,
+        broker=SimulatedBroker(QueueAwareFill(), min_latency_ms=latency_ms, max_latency_ms=latency_ms),
+    ).run())
+
+    stamps = [point.time_stamp for point in portfolio.equity_curve]
+    assert stamps == sorted(stamps)
+    assert [trade.open_time for trade in portfolio.open_trades] == [_at(opened)]
+
+
+def test_a_print_reported_after_the_last_event_is_never_seen():
+    strategy, _, _ = _run([_book(0), _late_print(1, observed=30), _book(2)], replay_observed_at=True)
+
+    assert strategy.calls == ["book", "book"]
 
 
 # ----- Ending ----- #

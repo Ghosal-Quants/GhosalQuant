@@ -48,6 +48,7 @@ class Backtester:
             portfolio = portfolio,
             broker = broker,
             contracts = contracts,
+            replay_observed_at = True,
         )
 
         self._portfolio = self.execution_system.portfolio

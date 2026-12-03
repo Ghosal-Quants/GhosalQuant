@@ -1,4 +1,6 @@
 import asyncio
+import heapq
+import itertools
 import logging
 import sys
 from collections import Counter
@@ -120,6 +122,7 @@ class ExecutionSystem:
             journal: EventStore | None = None,
             contracts: ContractRegistry | None = None,
             settlement_time: time = DEFAULT_SETTLEMENT_TIME,
+            replay_observed_at: bool = False,
     ) -> None:
 
         self.data_src = data_src
@@ -136,12 +139,16 @@ class ExecutionSystem:
         self._unidentified: Counter[str] = Counter()
         self.contracts = contracts if contracts is not None else ContractRegistry()
         self.settlement_time = settlement_time
+        # Holds a recorded print back from the marks and the strategy until its observed_at.
+        self.replay_observed_at = replay_observed_at
 
         self._price_history: dict[str, list[float]] = {}
         self._last_snapshot_at: datetime | None = None
         self._last_snapshot_version: int | None = None
         self._last_event_time: datetime | None = None
         self._replacements: dict[_ReplacementScope, _Replacement] = {}
+        self._late_prints: list[tuple[datetime, int, PublicTrade]] = []
+        self._late_print_seq = itertools.count()
 
         if self.portfolio is not None and self.risk_manager is None:
             raise ValueError("A RiskManager has to be used in combination with a Portfolio.")
@@ -157,27 +164,16 @@ class ExecutionSystem:
 
         try:
             async for raw in self.data_src:
+                await self._process_late_prints(raw.time_stamp)
                 await self._expire_due(raw.time_stamp)
 
                 event: MarketEvent = raw
-                self._last_event_time = raw.time_stamp
                 if self.broker:
                     event = self.broker.on_market_event(raw)
                 await self._collect()
 
-                # price_history stays a bar series; the risk rules read it as one.
-                if isinstance(raw, Bar):
-                    self._record_price(raw)
-                if self.portfolio:
-                    self._mark(raw)
-                # Settle last: the position and the underlier price both have to be current.
-                await self._settle_expiries(raw.time_stamp)
-
-                await self._send_replacements(raw)
-
-                contexts = _LazyContexts(self, raw.symbol)
-                for signal in self._signals_for(event, contexts):
-                    await self._emit(signal, contexts, raw)
+                if not self._held_until_observed(raw):
+                    await self._process(raw, event, raw.time_stamp)
 
             self._flush_equity()
 
@@ -189,6 +185,39 @@ class ExecutionSystem:
 
             if self.broker:
                 await self.broker.disconnect()
+
+    async def _process(self, raw: MarketEvent, event: MarketEvent, at: datetime) -> None:
+        """Mark from ``raw`` and let the strategy act on ``event``, the broker's view of it."""
+        self._last_event_time = at
+        # price_history stays a bar series; the risk rules read it as one.
+        if isinstance(raw, Bar):
+            self._record_price(raw)
+        if self.portfolio:
+            self._mark(raw, at)
+        # Settle last: the position and the underlier price both have to be current.
+        await self._settle_expiries(at)
+
+        await self._send_replacements(raw, at)
+
+        contexts = _LazyContexts(self, raw.symbol)
+        for signal in self._signals_for(event, contexts):
+            await self._emit(signal, contexts, raw)
+
+    def _held_until_observed(self, event: MarketEvent) -> bool:
+        if not self.replay_observed_at or not isinstance(event, PublicTrade):
+            return False
+        if event.effective_observed_at <= event.time_stamp:
+            return False
+        heapq.heappush(self._late_prints, (event.effective_observed_at, next(self._late_print_seq), event))
+        return True
+
+    async def _process_late_prints(self, until: datetime) -> None:
+        while self._late_prints and self._late_prints[0][0] <= until:
+            observed_at, _, trade = heapq.heappop(self._late_prints)
+            await self._expire_due(observed_at)
+            if self.broker:
+                self.broker.on_time(observed_at)
+            await self._process(trade, trade, observed_at)
 
     # ----- Fills ----- #
 
@@ -305,7 +334,7 @@ class ExecutionSystem:
         self._call_hook("on_order_accepted", order, broker_order_id)
         # A taker can fill at once, and the next signal is judged on what it left.
         if await self._collect() and event is not None:
-            self._mark(event)
+            self._mark(event, self._last_event_time)
 
     def _risk_for(self, scope: _ReplacementScope | None, contexts: _LazyContexts) -> RiskContext:
         """The risk context without the orders a signal replaces."""
@@ -347,12 +376,12 @@ class ExecutionSystem:
             if not replacement.orders:
                 del self._replacements[held_scope]
 
-    async def _send_replacements(self, event: MarketEvent) -> None:
+    async def _send_replacements(self, event: MarketEvent, now: datetime) -> None:
         for scope, replacement in list(self._replacements.items()):
             # Sending an earlier one can book a fill that drops this one.
             if self._replacements.get(scope) is not replacement:
                 continue
-            if event.time_stamp - replacement.orders[0].time_stamp >= REPLACEMENT_MAX_WAIT:
+            if now - replacement.orders[0].time_stamp >= REPLACEMENT_MAX_WAIT:
                 logger.warning(
                     "Dropping the replacement for %s %s: its cancel is unconfirmed", scope.symbol, scope.side.value
                 )
@@ -432,7 +461,7 @@ class ExecutionSystem:
 
     # ----- Marking ----- #
 
-    def _mark(self, raw: MarketEvent) -> None:
+    def _mark(self, raw: MarketEvent, at: datetime) -> None:
         """Mark from the raw event, never from the broker's adjusted view."""
         portfolio = self.portfolio
         if isinstance(raw, Bar):
@@ -452,8 +481,8 @@ class ExecutionSystem:
         if price is None:
             return
 
-        portfolio.mark(symbol, price, raw.time_stamp)
-        self._maybe_snapshot(raw.time_stamp)
+        portfolio.mark(symbol, price, at)
+        self._maybe_snapshot(at)
 
     def _flush_equity(self) -> None:
         """
