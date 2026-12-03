@@ -138,7 +138,8 @@ class StreamRecorder:
             raise RuntimeError(f"{type(self).__name__} is closed")
         self._record_count += 1
         self._records_by_symbol[symbol] = self._records_by_symbol.get(symbol, 0) + 1
-        self._writer.write(row)
+        # Numbered so that identical records are each kept.
+        self._writer.write({**row, "event_index": self._record_count})
         return self._record_count
 
     def _scan_stream(self) -> None:
@@ -161,7 +162,7 @@ class StreamRecorder:
         }
 
     def _scan(self, row: Mapping[str, Any]) -> None:
-        ...
+        self._record_count = max(self._record_count, int(row.get("event_index") or 0))
 
     def _after_scan(self) -> None:
         ...
@@ -215,7 +216,6 @@ class OrderBookRecorder(StreamRecorder):
 
         previous_interval = self._interval_by_symbol.get(book.symbol)
         row = order_book_record(book, observed_at=seen_at, depth=self.depth)
-        row["event_index"] = self._record_count + 1
         row["recording_session_id"] = self.recording_session_id
         row["snapshot_state_changed"] = changed
         row["snapshot_reason"] = (
@@ -273,7 +273,7 @@ class OrderBookRecorder(StreamRecorder):
         if symbol and checksum:
             self._checksum_by_symbol[symbol] = checksum
             self._latest_by_symbol[symbol] = dict(row)
-        self._record_count = max(self._record_count, int(row.get("event_index") or 0))
+        super()._scan(row)
 
     def _after_scan(self) -> None:
         # The stream outranks the checkpoint; a stale interval would extend a superseded state.
@@ -314,12 +314,12 @@ class PublicTradeRecorder(StreamRecorder):
     Record public prints, dropping ones already seen.
 
     Feeds returning a rolling window repeat prints on every poll, so identified trades are
-    deduplicated against a bounded window of recent ids — unbounded, it would grow with the
+    deduplicated by symbol and id against a bounded window — unbounded, it would grow with the
     recording and be rewritten on every checkpoint. A print with no id is always recorded.
     """
 
     stream_name = "public_trades"
-    checkpoint_version = 1
+    checkpoint_version = 2
 
     def __init__(
         self,
@@ -331,11 +331,11 @@ class PublicTradeRecorder(StreamRecorder):
         if max_tracked_trade_ids <= 0:
             raise ValueError("max_tracked_trade_ids must be > 0")
         self.max_tracked_trade_ids = int(max_tracked_trade_ids)
-        self._seen_ids: OrderedDict[str, None] = OrderedDict()
+        self._seen_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
         super().__init__(output_dir, **options)
 
     def record(self, trade: PublicTrade, *, observed_at: datetime | None = None) -> bool:
-        trade_id = None if trade.trade_id is None else str(trade.trade_id)
+        trade_id = None if trade.trade_id is None else (trade.symbol, str(trade.trade_id))
         if trade_id is not None and trade_id in self._seen_ids:
             return False
         self._write(public_trade_record(trade, observed_at=observed_at), symbol=trade.symbol)
@@ -356,7 +356,7 @@ class PublicTradeRecorder(StreamRecorder):
             self.save_state(force=True)
         return RecordedTrades(new_trades=new_trades, total_trades=self._record_count)
 
-    def _remember(self, trade_id: str) -> None:
+    def _remember(self, trade_id: tuple[str, str]) -> None:
         self._seen_ids[trade_id] = None
         while len(self._seen_ids) > self.max_tracked_trade_ids:
             self._seen_ids.popitem(last=False)
@@ -364,20 +364,19 @@ class PublicTradeRecorder(StreamRecorder):
     def _restore(self, checkpoint: Mapping[str, Any]) -> None:
         super()._restore(checkpoint)
         self._seen_ids = OrderedDict(
-            (str(trade_id), None)
-            for trade_id in (checkpoint.get("seen_trade_ids") or ())
-            if trade_id is not None
+            ((str(symbol), str(trade_id)), None)
+            for symbol, trade_id in (checkpoint.get("seen_trades") or ())
         )
 
     def _scan(self, row: Mapping[str, Any]) -> None:
-        trade_id = row.get("trade_id")
-        if trade_id is not None:
-            self._remember(str(trade_id))
+        super()._scan(row)
+        if row.get("trade_id") is not None:
+            self._remember((str(row.get("symbol")), str(row["trade_id"])))
 
     def _checkpoint_payload(self) -> dict[str, Any]:
         return super()._checkpoint_payload() | {
             "max_tracked_trade_ids": self.max_tracked_trade_ids,
-            "seen_trade_ids": list(self._seen_ids),
+            "seen_trades": list(self._seen_ids),
         }
 
 

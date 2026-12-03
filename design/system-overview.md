@@ -1077,7 +1077,7 @@ Readers do not need to know which part of a stream is sealed:
 | Recorder | Stream | Behaviour |
 |---|---|---|
 | `OrderBookRecorder` | `order_book_events.jsonl` | Writes a book only when it changes, to `depth` levels when capped. |
-| `PublicTradeRecorder` | `public_trades.jsonl` | Drops prints already seen, against a bounded window of trade ids (`max_tracked_trade_ids`). A print with no id is always recorded. |
+| `PublicTradeRecorder` | `public_trades.jsonl` | Drops prints already seen, by symbol and id, against a bounded window (`max_tracked_trade_ids`). A print with no id is always recorded. |
 | `BarRecorder` | `bars.jsonl` | Writes bars as they arrive. |
 | `MarketEventRecorder` | all of the above | Routes a mixed stream by type, opening each stream on first use. |
 

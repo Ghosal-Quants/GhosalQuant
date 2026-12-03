@@ -417,13 +417,39 @@ def test_prints_without_an_id_are_always_recorded(tmp_path):
         assert recorder.record(make_trade(1)) is True
 
 
+def test_prints_alike_in_everything_are_all_replayed(tmp_path):
+    with MarketEventRecorder(tmp_path) as recorder:
+        for _ in range(2):
+            recorder.record(make_trade(0))
+            recorder.record(Bar(T0, "AAPL", 100.0, 101.0, 99.0, 100.5, 10.0))
+
+    replayed = drain(RecordedDataSource(tmp_path))
+    assert [type(event) for event in replayed] == [PublicTrade, PublicTrade, Bar, Bar]
+
+
+def test_a_recorder_numbers_on_from_where_it_stopped(tmp_path):
+    for _ in range(2):
+        with PublicTradeRecorder(tmp_path) as recorder:
+            recorder.record(make_trade(0))
+
+    assert [row["event_index"] for row in storage.iter_stream_records(tmp_path / "public_trades.jsonl")] == [1, 2]
+
+
+def test_a_trade_id_belongs_to_its_symbol(tmp_path):
+    for _ in range(2):
+        with PublicTradeRecorder(tmp_path) as recorder:
+            recorder.record(make_trade(0, "1"))
+            recorder.record(make_trade(0, "1", symbol="MSFT"))
+            assert recorder.record_count == 2
+
+
 def test_the_deduplication_window_is_bounded(tmp_path):
     with PublicTradeRecorder(tmp_path, max_tracked_trade_ids=2) as recorder:
         recorder.record_all([make_trade(index, f"t{index}") for index in range(4)])
-        assert list(recorder._seen_ids) == ["t2", "t3"]
+        assert list(recorder._seen_ids) == [("AAPL", "t2"), ("AAPL", "t3")]
 
     checkpoint = storage.read_checkpoint(tmp_path / "public_trades_state.json")
-    assert checkpoint["seen_trade_ids"] == ["t2", "t3"]
+    assert checkpoint["seen_trades"] == [["AAPL", "t2"], ["AAPL", "t3"]]
 
 
 def test_the_market_event_recorder_opens_a_stream_per_kind_used(tmp_path):
