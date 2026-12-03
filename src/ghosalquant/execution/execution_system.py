@@ -48,9 +48,8 @@ class _Replacement:
 
 class _LazyContexts:
     """
-    The risk and strategy contexts for one event, built on first use and shared by every signal
-    that event produces. One order book routinely yields several signals; building the contexts
-    per signal would make them the hot path.
+    The risk and strategy contexts for one event, built on first use and shared by its signals until
+    one sends an order. Building them per signal would make them the hot path.
     """
 
     __slots__ = ("_system", "_symbol", "_risk", "_strategy", "replaced")
@@ -135,47 +134,27 @@ class ExecutionSystem:
                 self._last_event_time = raw.time_stamp
                 if self.broker:
                     event = self.broker.on_market_event(raw)
-
-                # Mark from the raw event, never from the broker's adjusted view.
-                if self.portfolio:
-                    self._mark(raw)
+                await self._collect()
 
                 # price_history stays a bar series; the risk rules read it as one.
                 if isinstance(raw, Bar):
                     self._record_price(raw)
-
-                # Collect fills from the broker and pass to portfolio
-                if self.broker and self.portfolio:
-                    await self._apply_fills(self.broker.get_fills())
-                    await self._apply_cash_flows(self.broker.get_cash_flows())
-
-                # Settle last: the position and the underlier price both have to be current.
                 if self.portfolio:
-                    await self._settle_expiries(raw.time_stamp)
+                    self._mark(raw)
+                # Settle last: the position and the underlier price both have to be current.
+                await self._settle_expiries(raw.time_stamp)
 
-                self._send_replacements(raw.time_stamp)
+                await self._send_replacements(raw)
 
                 contexts = _LazyContexts(self, raw.symbol)
-
                 for signal in self._signals_for(event, contexts):
-                    await self._emit(signal, contexts)
+                    await self._emit(signal, contexts, raw)
 
             self._flush_equity()
 
         except (KeyboardInterrupt, asyncio.CancelledError):
             self._flush_equity()
-            self.strategy.on_end()
-
-            if self.broker:
-                await self.broker.disconnect()
             print("ExecutionSystem: Execution interrupted by user.", file=sys.stderr)
-        except Exception as e:
-            self.strategy.on_end()
-
-            if self.broker:
-                await self.broker.disconnect()
-
-            raise e
         finally:
             self.strategy.on_end()
 
@@ -183,6 +162,15 @@ class ExecutionSystem:
                 await self.broker.disconnect()
 
     # ----- Fills ----- #
+
+    async def _collect(self) -> bool:
+        """Book the broker's new fills and cash flows, returning whether there were fills."""
+        if self.broker is None or self.portfolio is None:
+            return False
+        fills = self.broker.get_fills()
+        await self._apply_fills(fills)
+        await self._apply_cash_flows(self.broker.get_cash_flows())
+        return bool(fills)
 
     async def _apply_fills(self, fills: list[Fill]) -> None:
         """
@@ -201,7 +189,6 @@ class ExecutionSystem:
             ):
                 continue
             await self.portfolio.process_fill(fill)
-            self._note_snapshot(fill.time_stamp)
             self._drop_replacement_after(fill)
             self._call_hook("on_fill", fill)
         if self.journal is not None:
@@ -217,7 +204,6 @@ class ExecutionSystem:
             ):
                 continue
             await self.portfolio.process_cash_flow(flow)
-            self._note_snapshot(flow.time_stamp)
         if self.journal is not None:
             self.journal.commit()
 
@@ -258,7 +244,7 @@ class ExecutionSystem:
 
     # ----- Event routing ----- #
 
-    async def _emit(self, signal: Signal, contexts: _LazyContexts) -> None:
+    async def _emit(self, signal: Signal, contexts: _LazyContexts, event: MarketEvent | None = None) -> None:
         if self.sig_sink is not None:
             await self.sig_sink.on_signal(signal)
         if self.risk_manager is None:
@@ -267,11 +253,15 @@ class ExecutionSystem:
         if order is None or self.broker is None:
             return
         if not self._held_for_replacement(order, contexts):
-            self._submit(order)
+            await self._submit(order, event)
+        contexts.invalidate()
 
-    def _submit(self, order: Order) -> None:
+    async def _submit(self, order: Order, event: MarketEvent | None) -> None:
         broker_order_id = self.broker.submit(order)
         self._call_hook("on_order_accepted", order, broker_order_id)
+        # A taker can fill at once, and the next signal is judged on what it left.
+        if await self._collect() and event is not None:
+            self._mark(event)
 
     def _held_for_replacement(self, order: Order, contexts: _LazyContexts) -> bool:
         """Cancel the resting orders ``order`` replaces, holding it while the venue still works one."""
@@ -286,7 +276,6 @@ class ExecutionSystem:
             contexts.replaced.add(key)
             self._replacements.pop(key, None)
             self.broker.cancel_open_orders(symbol=order.symbol, side=order.side)
-            contexts.invalidate()
             still_working = self._resting_ids(key)
             if still_working:
                 self._replacements[key] = _Replacement(still_working, [])
@@ -297,9 +286,12 @@ class ExecutionSystem:
         replacement.orders.append(order)
         return True
 
-    def _send_replacements(self, now: datetime) -> None:
+    async def _send_replacements(self, event: MarketEvent) -> None:
         for key, replacement in list(self._replacements.items()):
-            if now - replacement.orders[0].time_stamp >= REPLACEMENT_MAX_WAIT:
+            # Sending an earlier one can book a fill that drops this one.
+            if self._replacements.get(key) is not replacement:
+                continue
+            if event.time_stamp - replacement.orders[0].time_stamp >= REPLACEMENT_MAX_WAIT:
                 logger.warning("Dropping the replacement for %s %s: its cancel is unconfirmed", key[0], key[1].value)
                 del self._replacements[key]
                 continue
@@ -307,7 +299,7 @@ class ExecutionSystem:
             if not replacement.cancelling:
                 del self._replacements[key]
                 for order in replacement.orders:
-                    self._submit(order)
+                    await self._submit(order, event)
 
     def _drop_replacement_after(self, fill: Fill) -> None:
         """A replaced order that fills changes the position the held order was decided on."""
@@ -353,8 +345,7 @@ class ExecutionSystem:
                     await self._emit(signal, contexts)
 
     def _open_orders_by_id(self) -> dict[str, Order]:
-        views = getattr(self.broker, "open_order_views", None)
-        return {view.broker_order_id: view.order for view in views()} if callable(views) else {}
+        return {view.broker_order_id: view.order for view in self._open_order_views()}
 
     def _signals_for(self, event: MarketEvent, contexts: _LazyContexts) -> list[Signal]:
         match event:
@@ -379,6 +370,7 @@ class ExecutionSystem:
     # ----- Marking ----- #
 
     def _mark(self, raw: MarketEvent) -> None:
+        """Mark from the raw event, never from the broker's adjusted view."""
         portfolio = self.portfolio
         if isinstance(raw, Bar):
             portfolio.update_equity(raw)
@@ -477,18 +469,7 @@ class ExecutionSystem:
         if self.portfolio is not None:
             open_positions = int(self.portfolio.open_position_count)
             open_qty_by_symbol = dict(self.portfolio.open_qty_by_symbol)
-            position_cost_by_symbol = {
-                symbol: sum(
-                    float(trade.entry_price) * float(trade.size)
-                    for trade in trades.values()
-                )
-                for symbol, trades in getattr(
-                    self.portfolio,
-                    "_open_trades",
-                    {},
-                ).items()
-                if trades
-            }
+            position_cost_by_symbol = dict(self.portfolio.open_cost_by_symbol)
             peak_equity = float(self.portfolio.peak_equity)
             equity = float(self.portfolio.current_equity)
             cash = float(self.portfolio.cash_balance)

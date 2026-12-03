@@ -147,22 +147,23 @@ A `DataSource` yields `MarketEvent`s: `Bar`s, `OrderBook`s, and `PublicTrade`s i
    that symbol has an event, so without this an order stays visible long after the venue would have cancelled it.
 1. Passes the event to the `Broker` (`on_bar` / `on_order_book` / `on_public_trade`). A simulation broker may return
    an adjusted view of an order book for the strategy to see.
-2. Marks the `Portfolio` from the **raw** event: a bar's close, a two-sided book's mid (or bid/ask under
+2. Drains any new `Fill`s from the `Broker`, feeds them into the `Portfolio`, and calls `Strategy.on_fill`; then
+   feeds it the broker's `CashFlow`s.
+3. Records the bar close in `price_history` (bars only — the risk rules read it as a bar series).
+4. Marks the `Portfolio` from the **raw** event: a bar's close, a two-sided book's mid (or bid/ask under
    `MarkPolicy.CONSERVATIVE`), or a print. A one-sided book leaves the previous mark in place. Bars snapshot equity
    every time; books and prints snapshot at most once per `snapshot_interval` (and whenever a fill changed the
    accounting), so a high-frequency book feed does not bloat the equity curve. Under `MarkPolicy.BARS` only bars
    mark, for a venue that publishes its own mark price.
-3. Records the bar close in `price_history` (bars only — the risk rules read it as a bar series).
-4. Drains any new `Fill`s from the `Broker`, feeds them into the `Portfolio`, and calls `Strategy.on_fill`; then
-   feeds it the broker's `CashFlow`s.
-5. Dispatches the event to `on_market_data(bar)`, `on_order_book(book, context)`, or `on_public_trade(trade, context)`
+5. Settles contracts whose expiry has passed (§2.8).
+6. Dispatches the event to `on_market_data(bar)`, `on_order_book(book, context)`, or `on_public_trade(trade, context)`
    and passes each resulting `Signal` through the sinks and the `RiskManager`; accepted orders are reported back
    through `Strategy.on_order_accepted(order, broker_order_id)`. An order with `REPLACE_ENTRY_ORDERS` or
    `REPLACE_EXIT_ORDERS` first cancels the symbol's resting orders on its side. If the venue has not confirmed yet, the
    order is held and sent on a later event once they have gone, so the old and new orders cannot both fill. A held
    order is dropped if a replaced order fills, if a newer replacement arrives, or after 30 seconds.
 
-The `RiskContext` and `StrategyContext` for an event are built once, lazily, and shared by every signal it produces.
+The `RiskContext` and `StrategyContext` are built lazily and rebuilt after each order an event sends.
 
 ## 2 Core types
 The primary types used throughout the system are defined in `ghosalquant.core.types`. The ones a strategy works
