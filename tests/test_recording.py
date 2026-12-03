@@ -119,6 +119,17 @@ def test_duplicated_records_are_not_counted_twice(tmp_path):
     assert [row["index"] for row in storage.iter_stream_records(path)] == [1, 2]
 
 
+def test_a_record_copied_out_of_a_sealed_segment_is_not_counted_twice(tmp_path):
+    path = tmp_path / "stream.jsonl"
+    with storage.SegmentedParquetWriter(path) as writer:
+        writer.write({"b": 1, "a": 2.5})
+        writer.compact_now()
+    copy = storage.segments_dir_for(path) / "segment-zz.jsonl"
+    copy.write_text('{"b": 1, "a": 2.5}\n{"b": 2, "a": 2.5}\n', encoding="utf-8")
+
+    assert [row["b"] for row in storage.iter_stream_records(path)] == [1, 2]
+
+
 def test_a_tampered_segment_fails_verification(tmp_path):
     path = tmp_path / "stream.jsonl"
     segment = storage.segments_dir_for(path) / "segment-tampered.jsonl"

@@ -74,7 +74,7 @@ def order_book_record(book: OrderBook, *, observed_at: datetime | None = None, d
         "symbol": book.symbol,
         "sequence": book.sequence,
         "depth": depth,
-        "checksum": order_book_checksum(book, depth=depth),
+        "checksum": _checksum(book.symbol, bids, asks),
         "best_bid": None if book.best_bid is None else book.best_bid.price,
         "best_ask": None if book.best_ask is None else book.best_ask.price,
         "spread": book.spread,
@@ -99,11 +99,11 @@ def order_book_from_record(row: Mapping[str, Any]) -> OrderBook:
 
 def order_book_checksum(book: OrderBook, *, depth: int | None = None) -> str:
     """A content hash of the visible book, so an unchanged book is recognised without comparing it."""
-    payload = {
-        "symbol": book.symbol,
-        "bids": _levels(book.bids, depth),
-        "asks": _levels(book.asks, depth),
-    }
+    return _checksum(book.symbol, _levels(book.bids, depth), _levels(book.asks, depth))
+
+
+def _checksum(symbol: str, bids: list[dict[str, float]], asks: list[dict[str, float]]) -> str:
+    payload = {"symbol": symbol, "bids": bids, "asks": asks}
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
