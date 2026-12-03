@@ -93,16 +93,19 @@ class ContractRegistry:
 
     def __init__(self, contracts: Iterable[Contract] = ()) -> None:
         self._by_symbol = {contract.symbol: contract for contract in contracts}
+        self._resolved = dict(self._by_symbol)
 
     def __contains__(self, symbol: str) -> bool:
         return symbol in self._by_symbol
 
     def get(self, symbol: str) -> Contract:
-        contract = self._by_symbol.get(symbol)
-        return Contract.equity(symbol) if contract is None else contract
+        contract = self._resolved.get(symbol)
+        if contract is None:
+            contract = self._resolved[symbol] = Contract.equity(symbol)
+        return contract
 
     def register(self, contract: Contract) -> None:
-        self._by_symbol[contract.symbol] = contract
+        self._by_symbol[contract.symbol] = self._resolved[contract.symbol] = contract
 
     @property
     def contracts(self) -> tuple[Contract, ...]:

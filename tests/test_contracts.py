@@ -78,14 +78,16 @@ def test_an_unregistered_symbol_is_a_share_of_itself():
 def test_a_registry_knows_what_it_was_told_and_nothing_more():
     registry = ContractRegistry([option()])
 
-    assert OCC in registry
-    assert "AAPL" not in registry
     assert registry.get(OCC).strike == 150.0
     assert registry.get("AAPL").multiplier == 1.0
+    assert OCC in registry
+    assert "AAPL" not in registry
+    assert registry.contracts == (option(),)
 
 
 def test_a_contract_can_be_registered_later():
     registry = ContractRegistry()
+    assert registry.get(OCC).right is None
     registry.register(option())
 
     assert registry.get(OCC).right is Right.CALL
