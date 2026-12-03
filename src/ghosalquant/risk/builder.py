@@ -1,13 +1,16 @@
 from typing import Any
 
 from .risk_manager import RiskManager
+from .rules.rule_buying_power import BuyingPower
 from .rules.rule_confidence_sizer import ConfidenceSizer
+from .rules.rule_long_only import LongOnly
 from .rules.rule_max_open_positions import MaxOpenPositions
 from .rules.rule_regime_filter import RegimeFilter
 from .rules.rule_drawdown_killswitch import DrawdownKillSwitch
 from .rules.rule_correlation_filter import CorrelationFilter
 from .rules.rule_integer_quantity import IntegerQuantity
 from .rules.rule_max_symbol_exposure import MaxSymbolExposure
+from .rules.rule_price_collar import PriceCollar
 from .rules.rule_signal_quantity_cap import SignalQuantityCap
 from .rules.rule_symbol_capital_sizer import SymbolCapitalFractionSizer
 from .rules.rule_tick_rounding import TickRounding
@@ -120,6 +123,18 @@ def make_tick_rounding(p: dict[str, Any]) -> TickRounding:
     )
 
 
+def make_buying_power(p: dict[str, Any]) -> BuyingPower:
+    return BuyingPower(buffer=float(p.get("buffer", 0.0)))
+
+
+def make_long_only(p: dict[str, Any]) -> LongOnly:
+    return LongOnly()
+
+
+def make_price_collar(p: dict[str, Any]) -> PriceCollar:
+    return PriceCollar(max_deviation=float(p["max_deviation"]))
+
+
 def _optional_float(value: Any) -> float | None:
     return None if value is None else float(value)
 
@@ -136,6 +151,9 @@ _RULES = {
     "SymbolCapitalFractionSizer": make_symbol_capital_sizer,
     "CashAllocation": make_cash_allocation,
     "TickRounding": make_tick_rounding,
+    "BuyingPower": make_buying_power,
+    "LongOnly": make_long_only,
+    "PriceCollar": make_price_collar,
 }
 
 

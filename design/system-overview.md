@@ -315,6 +315,7 @@ class RiskContext:
     price_history: dict[str, list[float]] | None = None
     open_orders: tuple[OpenOrderView, ...] = ()
     contracts: ContractRegistry
+    last_prices: dict[str, float]
 ```
 
 ### 2.8 Contracts
@@ -328,6 +329,8 @@ Contract(symbol="AAPL  260116C00150000", underlier="AAPL", multiplier=100.0,
 
 `underlier` is the contract's own symbol for a share, so netting a derivative against its underlying is one lookup
 rather than a special case.
+
+`initial_margin` is the share of its value a position posts as margin; the default of 1 is fully paid.
 
 `ContractRegistry` holds them, and never returns `None`: a symbol nobody registered is a share of itself, so an
 empty registry behaves exactly as no registry at all and only what is *not* a share has to be described. It never
@@ -582,8 +585,8 @@ Risk management sits between signal generation and order execution. The `RiskMan
 ### 6.1 How it works
 1. A `Signal` is converted into a mutable `OrderDraft`.
 2. A `TARGET_WEIGHT` in the signal's metadata becomes the trade that brings the position to that share of equity,
-   net of what is held and resting. A buy is capped at what `RiskContext.cash` pays for, keeping `cash_buffer`
-   (default 1%) of equity unspent for the move before it fills: the portfolio refuses a fill it can't afford.
+   net of what is held and resting. A buy is capped at what the account can carry, keeping `cash_buffer`
+   (default 1%) of equity unspent for the move before it fills.
 3. Each `RiskRule` in the chain calls `apply(draft, context) -> bool`.
    - Rules can mutate the draft (e.g. resize quantity) or return `False` to block the order entirely.
 4. If all rules pass and the draft has a positive quantity, an immutable `Order` is created and returned. A draft
@@ -603,6 +606,9 @@ Risk management sits between signal generation and order execution. The `RiskMan
 | `FractionalKellySizer` | Sizes a `BUY` at `fraction` of the Kelly stake computed from the signal's `confidence`, `take_profit` and `stop_loss`, capped at `max_notional_fraction` of sizing capital. Blocks a buy with no edge. |
 | `MaxSymbolExposure` | Caps one symbol's notional as a fraction of sizing capital, counting resting buys and charging a taker's fee (or the order's `RISK_UNIT_COST`) into the ceiling. Trims rather than blocks where there is room. |
 | `CashAllocationRule` | Keeps dry powder: trims a `BUY` to the tightest of the account, symbol, bucket and per-order ceilings on how much may sit in resting buys. |
+| `BuyingPower` | Trims an order to what the account's cash and margin can carry beside its resting orders. `buffer` keeps back a share of equity. Closing is always allowed. |
+| `LongOnly` | Trims a `SELL` to the part of the position no resting sell offers. |
+| `PriceCollar` | Blocks a buy limited more than `max_deviation` above the last price, or a sell that far below it. |
 | `TickRounding` | Rounds a limit price to one the venue accepts. A buy floors and a sell ceilings, so it can only move the price in the trader's favour. `tick_size_by_symbol` overrides the default per instrument. |
 
 Rules report through `logging`, one logger per rule module, so a backtest is quiet unless you ask for it.
@@ -744,15 +750,14 @@ The default implementation (`ghosalquant.portfolio.basic_portfolio`). Key behavi
   on `SELL` fills using LIFO order. Supports partial closes. A fill carrying an `execution_id` is applied once and
   only once — a venue can report the same execution twice, and applying it again invents a position the account
   never held. Fills without one (a simulated broker has none) are applied as before.
-- **Unaffordable fills are refused.** A fill that opens or adds to a long position and costs more than the cash
-  balance (notional plus commission) is not booked and is logged at `WARNING`. The broker has still filled it, so
-  the two disagree from then on; sizing with `TARGET_WEIGHT` (§6.1) keeps buys within cash.
-- **`fill_count`**: Fills that changed cash or a position, so a refused or duplicate fill is not counted.
+- **Every fill is booked**, whatever it does to cash: the broker has filled it. `BuyingPower` (§6.2) and
+  `TARGET_WEIGHT` (§6.1) keep orders within the account.
+- **`fill_count`**: Fills that changed cash or a position, so a duplicate fill is not counted.
   `calculate_kpms` reports it as `BacktestKPMs.fills`.
 - **Positions are signed.** A fill nets against what is held: it opens, reduces, or reverses through flat, so a
   sell with nothing to sell opens a short rather than doing nothing. That is how selling premium works, and it is
-  what `open_qty_by_symbol` being negative means. Margin is not modelled — what may be shorted is a risk rule's
-  business, not the portfolio's.
+  what `open_qty_by_symbol` being negative means. What may be shorted is a risk rule's business (`BuyingPower`,
+  `LongOnly`), not the portfolio's.
 - **`adopt(cash, positions)`**: Start from what the account actually holds instead of from `init_capital`. A live
   session inherits cash and positions this process did not create, and every capital-aware risk rule sizes from
   equity, so starting flat means sizing against a number nobody chose. Must be called before any fills.

@@ -568,6 +568,7 @@ class ExecutionSystem:
         open_positions = 0
         open_qty_by_symbol: dict[str, float] = {}
         position_cost_by_symbol: dict[str, float] = {}
+        last_prices: dict[str, float] = {}
         peak_equity: float | None = None
         equity: float | None = None
         cash: float | None = None
@@ -577,6 +578,7 @@ class ExecutionSystem:
             open_positions = int(self.portfolio.open_position_count)
             open_qty_by_symbol = dict(self.portfolio.open_qty_by_symbol)
             position_cost_by_symbol = dict(self.portfolio.open_cost_by_symbol)
+            last_prices = dict(self.portfolio.last_prices)
             peak_equity = float(self.portfolio.peak_equity)
             equity = float(self.portfolio.current_equity)
             cash = float(self.portfolio.cash_balance)
@@ -598,6 +600,7 @@ class ExecutionSystem:
             ),
             open_orders=self._committed_orders(),
             contracts=self.contracts,
+            last_prices=last_prices,
         )
 
 
