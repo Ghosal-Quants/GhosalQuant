@@ -643,9 +643,9 @@ Backtesting is handled by the `Backtester` base class from `ghosalquant.backtest
 
 ### 7.1 `Backtester`
 - **Constructor**: Accepts `strategy`, `data_src`, and optionally `signal_destination`, `portfolio`, `risk_manager`,
-  and `config`. If no portfolio is given, a `BasicPortfolio` with 10,000 initial capital is created. If no risk
-  manager is given, one is built from `config.risk` when `config.system.use_risk_manager` is set (the default), and
-  one with no rules otherwise.
+  `broker`, `config`, `contracts`, `mark_policy` and `snapshot_interval`. If no portfolio is given, a `BasicPortfolio`
+  with 10,000 initial capital is created. If no risk manager is given, one is built from `config.risk` when
+  `config.system.use_risk_manager` is set (the default), and one with no rules otherwise.
 - **`Backtester.from_config(strategy, config_path=..., config=...)`**: Class method that takes a `Config` or loads one
   from YAML, creates the appropriate `DataSource` via `datasource_from_config`, and wires everything together. The
   config needs `DATA` and `TIME_RANGE`.
@@ -767,7 +767,9 @@ The applied-execution set is in memory. Across a restart the venue is the author
 from the account, and `ExecutionSystem`'s journal (§15.4) is what stops a fill being applied twice.
 
 `ghosalquant.portfolio.marks` holds the `MarkPolicy` (`MID`, `CONSERVATIVE` or `BARS`) and the `mark_from_book` /
-`mark_from_trade` functions the loop uses.
+`mark_from_trade` functions it uses. A `mark_policy` is any `Marker`. `FairValueMarks(FairValueConfig(depth=...))` is
+one for markets that trade rarely: the median of the last price and of quantity-weighted median prices over each
+half-life, each held between the prices where `depth` is bid and offered. `to_dict` / `from_dict` save its state.
 
 ### 8.2 Executable Valuation
 `PortfolioValuationEngine` (`ghosalquant.portfolio.valuation`) values a portfolio three ways at once:

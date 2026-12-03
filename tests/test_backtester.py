@@ -8,12 +8,13 @@ import pytest
 
 from ghosalquant import Strategy
 from ghosalquant.backtester import Backtester, DataFrameBacktester
-from ghosalquant.brokerage import SimBroker
+from ghosalquant.brokerage import QueueAwareFill, SimBroker, SimulatedBroker
 from ghosalquant.core import metadata_keys
-from ghosalquant.core.types import BookLevel, Fill, OrderBook, PublicTrade, Signal, SignalType
+from ghosalquant.core.types import BookLevel, Fill, Liquidity, OrderBook, PublicTrade, Signal, SignalType
 from ghosalquant.data_layer.list_datasource import ListDataSource
 from ghosalquant.execution.strategy_base import OrderBookStrategy
 from ghosalquant.portfolio.basic_portfolio import BasicPortfolio
+from ghosalquant.portfolio.marks import MarkPolicy
 from ghosalquant.util.config import BrokerConfig, Config, ConfigError, SimBrokerConfig
 
 # No spread, slippage or impact, so fills land exactly on the bar price.
@@ -203,3 +204,26 @@ def test_a_backtest_keeps_a_late_print_from_the_strategy_until_it_was_reported()
     Backtester(strategy=strategy, data_src=ListDataSource([books[0], late, *books[1:]]), broker=SimBroker()).run()
 
     assert strategy.seen == [(books[1].time_stamp, 100.0)]
+
+
+def test_a_backtest_marks_and_snapshots_the_way_it_is_told():
+    start = datetime(2024, 1, 2, 14, 30)
+    books = [
+        OrderBook(start + timedelta(seconds=second), "X", (BookLevel(99.0, 5.0),), (BookLevel(101.0, 5.0),))
+        for second in range(30)
+    ]
+
+    class BuyFirst(SeePrints):
+        def on_order_book(self, book, context=None):
+            if book is books[0]:
+                return Signal(book.time_stamp, "X", SignalType.BUY, 101.0, quantity=1.0, limit_price=101.0,
+                              liquidity=Liquidity.TAKER)
+
+    backtester = Backtester(
+        strategy=BuyFirst(), data_src=ListDataSource(books), broker=SimulatedBroker(QueueAwareFill()),
+        mark_policy=MarkPolicy.CONSERVATIVE, snapshot_interval=timedelta(seconds=10),
+    )
+    backtester.run()
+
+    assert backtester.unrealised_pnl == pytest.approx(-2.0)
+    assert len(list(backtester.equity_curve)) <= 5
