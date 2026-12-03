@@ -1,11 +1,21 @@
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Iterable, Mapping, Protocol, Sequence
+from typing import Iterable, Protocol, Sequence
 import math
 import random
 
 from ..core import metadata_keys
-from ..core.types import Bar, BookLevel, Liquidity, MarketEvent, Order, OrderBook, PublicTrade, SignalType
+from ..core.types import (
+    Bar,
+    BookLevel,
+    Liquidity,
+    MarketEvent,
+    OpenOrderView,
+    Order,
+    OrderBook,
+    PublicTrade,
+    SignalType,
+)
 
 _EPS = 1e-12
 
@@ -30,6 +40,8 @@ class RestingOrder:
     queue_ahead_quantity: float = 0.0
     age_events: int = 0
     sweep_pending: bool = False
+    expires_at: datetime | None = None
+    _view: OpenOrderView | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def symbol(self) -> str:
@@ -38,6 +50,26 @@ class RestingOrder:
     @property
     def side(self) -> SignalType:
         return self.order.side
+
+    def view(self) -> OpenOrderView:
+        """The order as strategies and risk rules see it, built again only once it has changed."""
+        view = self._view
+        if (
+            view is None
+            or view.remaining_quantity != self.remaining_quantity
+            or view.queue_ahead_quantity != self.queue_ahead_quantity
+            or view.limit_price != self.limit_price
+        ):
+            view = self._view = OpenOrderView(
+                broker_order_id=self.broker_order_id,
+                order=self.order,
+                remaining_quantity=self.remaining_quantity,
+                submitted_at=self.submitted_at,
+                limit_price=self.limit_price,
+                liquidity=self.liquidity,
+                queue_ahead_quantity=self.queue_ahead_quantity,
+            )
+        return view
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,8 +323,8 @@ class QueueAwareFill:
         if not bid_keys and not ask_keys:
             return book
         return book.replace(
-            bids=_remaining(book.symbol, "bid", book.bids, self._consumed) if bid_keys else book.bids,
-            asks=_remaining(book.symbol, "ask", book.asks, self._consumed) if ask_keys else book.asks,
+            bids=_remaining(book.bids, self._consumed_by_price(bid_keys)) if bid_keys else book.bids,
+            asks=_remaining(book.asks, self._consumed_by_price(ask_keys)) if ask_keys else book.asks,
         )
 
     # ----- Matching ----- #
@@ -380,6 +412,9 @@ class QueueAwareFill:
         self._consumed[key] = self._consumed.get(key, 0.0) + float(quantity)
         self._consumed_keys.setdefault((symbol, side), set()).add(key)
 
+    def _consumed_by_price(self, keys: Iterable[tuple[str, str, float]]) -> dict[float, float]:
+        return {key[2]: self._consumed[key] for key in keys}
+
     def _reconcile(self, book: OrderBook) -> None:
         if not (self._consumed_keys.get((book.symbol, "bid")) or self._consumed_keys.get((book.symbol, "ask"))):
             for key in self._displayed_keys.pop(book.symbol, ()):
@@ -458,22 +493,13 @@ def _displayed_by_key(book: OrderBook) -> dict[tuple[str, str, float], float]:
     return quantities
 
 
-def _remaining(
-    symbol: str,
-    side: str,
-    levels: Iterable[BookLevel],
-    consumed: Mapping[tuple[str, str, float], float],
-) -> tuple[BookLevel, ...]:
-    left: dict[tuple[str, str, float], float] = {}
+def _remaining(levels: Iterable[BookLevel], consumed: dict[float, float]) -> tuple[BookLevel, ...]:
     out: list[BookLevel] = []
     for level in levels:
-        key = (symbol, side, float(level.price))
-        budget = left.setdefault(key, consumed.get(key, 0.0))
-        quantity = float(level.quantity)
-        if budget > 0.0:
-            reduction = min(quantity, budget)
-            quantity -= reduction
-            left[key] = budget - reduction
-        if quantity > _EPS:
-            out.append(BookLevel(level.price, quantity))
+        taken = min(float(level.quantity), consumed.get(level.price, 0.0))
+        if taken > 0.0:
+            consumed[level.price] -= taken
+            level = BookLevel(level.price, float(level.quantity) - taken)
+        if level.quantity > _EPS:
+            out.append(level)
     return tuple(out)

@@ -111,6 +111,17 @@ def test_maker_order_rests_behind_displayed_queue_and_needs_a_print():
     assert broker.open_order_views("TEST")[0].remaining_quantity == 2.0
 
 
+def test_an_open_order_view_keeps_the_quantity_it_was_taken_with():
+    broker = _broker(model_queue_position=False)
+    broker.on_order_book(_book(0, [(100.0, 12)], [(100.5, 10)]))
+    broker.submit(_order(0, SignalType.BUY, 5.0, 100.0, Liquidity.MAKER))
+    before = broker.open_order_views("TEST")[0]
+
+    broker.on_public_trade(_trade(1, 100.0, 2.0, "t1"))
+    assert broker.open_order_views("TEST")[0].remaining_quantity == 3.0
+    assert before.remaining_quantity == 5.0
+
+
 def test_print_must_reach_the_limit():
     broker = _broker()
     broker.on_order_book(_book(0, [(100.0, 0)], [(101.0, 5)]))
@@ -363,6 +374,16 @@ def test_taker_consumption_is_withheld_from_the_book_until_redisplayed():
     # Once the venue redisplays more size the withheld amount decays away.
     refreshed = broker.on_order_book(_book(2, [(99.0, 5)], [(100.0, 14)]))
     assert refreshed.best_ask.quantity == 14.0
+
+
+def test_consumed_depth_is_withheld_once_where_a_venue_lists_each_order():
+    broker = _broker()
+    asks = [(100.0, 3), (100.0, 4)]
+    broker.on_order_book(_book(0, [(99.0, 5)], asks))
+    broker.submit(_order(0, SignalType.BUY, 4.0, 100.0, Liquidity.TAKER))
+
+    adjusted = broker.on_order_book(_book(1, [(99.0, 5)], asks))
+    assert [level.quantity for level in adjusted.asks] == [3.0]
 
 
 def test_a_level_the_venue_requotes_is_no_longer_withheld():

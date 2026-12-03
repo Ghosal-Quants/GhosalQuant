@@ -96,6 +96,7 @@ class SimulatedBroker(Broker):
         self.expire_orders(now=event.time_stamp, symbol=event.symbol)
 
         candidates = sorted(self._orders_for(event.symbol), key=lambda item: self.fill_model.priority(item[1]))
+        context = self._context(event.symbol)
         for order_id, resting in candidates:
             if order_id not in self._orders:
                 continue
@@ -106,7 +107,6 @@ class SimulatedBroker(Broker):
                 continue
 
             resting.age_events += 1
-            context = self._context(event.symbol)
             self._apply(resting, self.fill_model.fills_for(resting, self.fill_model.view(event), context))
             if self._finished(resting):
                 self._remove(order_id)
@@ -132,6 +132,7 @@ class SimulatedBroker(Broker):
             submitted_at=submitted_at,
             eligible_at=submitted_at + timedelta(milliseconds=self._latency_ms()),
             reject_on_eligibility=self._rng.random() < self.reject_probability,
+            expires_at=order_expires_at(order, self.max_order_age_seconds),
         )
 
         self._apply(resting, self.fill_model.on_submitted(resting, self._context(order.symbol)))
@@ -187,9 +188,8 @@ class SimulatedBroker(Broker):
     def _finished(self, resting: RestingOrder) -> bool:
         if resting.remaining_quantity <= _EPS:
             return True
-        return cancels_remainder_after_first_fill(resting.order) and (
-            resting.remaining_quantity < float(resting.order.quantity)
-        )
+        partly_filled = resting.remaining_quantity < float(resting.order.quantity)
+        return partly_filled and cancels_remainder_after_first_fill(resting.order)
 
     # ----- Order lifecycle ----- #
 
@@ -202,12 +202,14 @@ class SimulatedBroker(Broker):
     ) -> list[str]:
         """Expire resting orders past their time to live, driven by a clock rather than by data."""
         expired: list[str] = []
+        due = self.next_order_expiry_at()
+        if due is None or now < due:
+            return expired
         candidates = self._orders_for(symbol) if symbol is not None else list(self._orders.items())
         for order_id, resting in candidates:
             if side is not None and resting.side is not side:
                 continue
-            expires_at = self._expires_at(resting)
-            if expires_at is not None and now >= expires_at:
+            if resting.expires_at is not None and now >= resting.expires_at:
                 expired.append(order_id)
                 self._remove(order_id)
         return expired
@@ -215,8 +217,7 @@ class SimulatedBroker(Broker):
     def next_order_expiry_at(self) -> datetime | None:
         while self._expiry_heap:
             expires_at, _, order_id = self._expiry_heap[0]
-            resting = self._orders.get(order_id)
-            if resting is not None and self._expires_at(resting) == expires_at:
+            if order_id in self._orders:
                 return expires_at
             heapq.heappop(self._expiry_heap)
         return None
@@ -225,25 +226,15 @@ class SimulatedBroker(Broker):
         return {
             resting.symbol
             for resting in self._orders.values()
-            if (expires_at := self._expires_at(resting)) is not None and expires_at <= until
+            if resting.expires_at is not None and resting.expires_at <= until
         }
 
     # ----- OpenOrderQueries ----- #
 
     def open_order_views(self, symbol: str | None = None) -> tuple[OpenOrderView, ...]:
-        return tuple(
-            OpenOrderView(
-                broker_order_id=resting.broker_order_id,
-                order=resting.order,
-                remaining_quantity=resting.remaining_quantity,
-                submitted_at=resting.submitted_at,
-                limit_price=resting.limit_price,
-                liquidity=resting.liquidity,
-                queue_ahead_quantity=resting.queue_ahead_quantity,
-            )
-            for resting in self._orders.values()
-            if symbol is None or resting.symbol == symbol
-        )
+        if symbol is None:
+            return tuple(resting.view() for resting in self._orders.values())
+        return tuple(resting.view() for _, resting in self._orders_for(symbol))
 
     def cancel_open_orders(
         self,
@@ -280,9 +271,8 @@ class SimulatedBroker(Broker):
     def _register(self, order_id: str, resting: RestingOrder) -> None:
         self._orders[order_id] = resting
         self._ids_by_symbol.setdefault(resting.symbol, {})[order_id] = None
-        expires_at = self._expires_at(resting)
-        if expires_at is not None:
-            heapq.heappush(self._expiry_heap, (expires_at, next(self._expiry_seq), order_id))
+        if resting.expires_at is not None:
+            heapq.heappush(self._expiry_heap, (resting.expires_at, next(self._expiry_seq), order_id))
 
     def _remove(self, order_id: str) -> RestingOrder | None:
         resting = self._orders.pop(order_id, None)
@@ -296,14 +286,7 @@ class SimulatedBroker(Broker):
         return resting
 
     def _orders_for(self, symbol: str) -> list[tuple[str, RestingOrder]]:
-        return [
-            (order_id, self._orders[order_id])
-            for order_id in self._ids_by_symbol.get(symbol, ())
-            if order_id in self._orders
-        ]
-
-    def _expires_at(self, resting: RestingOrder) -> datetime | None:
-        return order_expires_at(resting.order, self.max_order_age_seconds)
+        return [(order_id, self._orders[order_id]) for order_id in self._ids_by_symbol.get(symbol, ())]
 
 
 def _now_like(reference: datetime) -> datetime:
