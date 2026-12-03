@@ -181,6 +181,27 @@ def test_a_failed_poll_can_roll_its_events_back(tmp_path):
         assert [event.payload for event in store.events()] == [{"quantity": 1}]
 
 
+def test_a_poll_that_raises_records_nothing(tmp_path):
+    path = tmp_path / "store.db"
+    with pytest.raises(RuntimeError):
+        with EventStore(path) as store:
+            store.record("fill", {"quantity": 1}, observed_at=T0)
+            store.commit()
+            store.record("fill", {"quantity": 2}, observed_at=T0)
+            raise RuntimeError("the portfolio refused it")
+
+    with EventStore(path) as reopened:
+        assert [event.payload for event in reopened.events()] == [{"quantity": 1}]
+
+
+def test_events_of_one_moment_stay_in_the_order_they_happened(tmp_path):
+    with EventStore(tmp_path / "store.db") as store:
+        for index in range(20):
+            store.record("fill", {"index": index}, observed_at=T0)
+
+        assert [event.payload["index"] for event in store.events()] == list(range(20))
+
+
 def test_recording_the_same_event_twice_stores_it_once(tmp_path):
     with EventStore(tmp_path / "store.db") as store:
         assert store.record("fill", {"id": "f1"}, observed_at=T0) is True

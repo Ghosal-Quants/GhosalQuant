@@ -1169,8 +1169,8 @@ WAL with `synchronous=FULL`, one row per event, ordered by an autoincrementing `
 committed; `checkpoint(state)` writes the state and commits both in one transaction. After a crash the state you
 load is exactly the state the events on disk add up to — never a checkpoint ahead of its journal, nor a journal
 whose events were already folded into a state that was never saved. `rollback()` discards the events a failed poll
-wrote. Events are keyed by a hash of their own content and inserted with `INSERT OR IGNORE`, so replaying a poll
-that was already recorded adds nothing.
+wrote, as does leaving its `with` block on an exception. Events are keyed by a hash of their own content and
+inserted with `INSERT OR IGNORE`, so replaying a poll that was already recorded adds nothing.
 
 | Call | Purpose |
 |---|---|
