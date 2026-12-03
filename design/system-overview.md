@@ -433,6 +433,10 @@ class Liquidity(str, Enum):
     TAKER = "taker"
 ```
 
+`ghosalquant.core.depth` reads a book: `without_orders(book, orders)` is the book less our own resting orders,
+`sweep(book, side, quantity, limit_price=...)` is what an order would take at once (`sweep_levels` for one side), and
+`price_at_depth(levels, quantity)` is the price where one side reaches that depth.
+
 `OpenOrderView` is the read-only view of a resting order that brokers implementing `OpenOrderQueries` expose; it
 appears in `StrategyContext.open_orders` (this symbol) and `RiskContext.open_orders` (all symbols).
 `Signal`, `OrderDraft`, and `Order` carry first-class `limit_price` (``None`` means a market order) and `liquidity`

@@ -185,6 +185,7 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 ### Contracts and options (`ghosalquant.core`)
 - `ContractRegistry` and `Contract`: multiplier, option right, strike, expiry, and cash or physical settlement.
   `settlement_fills` settles positions at expiry.
+- `depth`: a book without our own orders, what an order would take from it, and where it reaches a given depth.
 - `blackscholes` (price, greeks, implied volatility), and `VolSurface` / `Smile` built from a chain.
 
 ### Metrics (`ghosalquant.metrics`)
