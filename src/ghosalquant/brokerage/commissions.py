@@ -5,7 +5,7 @@ from ..core.types import Liquidity
 
 
 class CommissionModel(Protocol):
-    """What a fill costs. Negative means the venue paid us."""
+    """What a fill costs. Negative means the venue paid us. ``price`` includes a contract's multiplier."""
 
     def charge(self, *, price: float, quantity: float, liquidity: Liquidity | None) -> float | None:
         ...

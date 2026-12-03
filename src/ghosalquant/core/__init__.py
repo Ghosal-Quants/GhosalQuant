@@ -8,6 +8,7 @@ from .contracts import (
     intrinsic_value,
     settlement_fills,
 )
+from .depth import Sweep, price_at_depth, sweep, sweep_levels, without_orders
 from .volatility import Smile, VolSurface
 from .types import (
     BacktestKPMs,
@@ -31,6 +32,11 @@ __all__ = [
     "blackscholes",
     "metadata_keys",
     "Greeks",
+    "Sweep",
+    "price_at_depth",
+    "sweep",
+    "sweep_levels",
+    "without_orders",
     "Smile",
     "VolSurface",
     "Contract",

@@ -1,8 +1,12 @@
 import asyncio
+import heapq
+import itertools
 import logging
 import sys
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from typing import Iterator, Mapping
 
 from ..core import metadata_keys
 from ..core.contracts import ContractRegistry, settlement_fills
@@ -25,9 +29,10 @@ from ..execution.sinks import SignalSink
 from ..risk.risk_manager import RiskManager
 from ..risk.types import RiskContext
 from ..portfolio.portfolio_base import Portfolio
-from ..portfolio.marks import MarkPolicy, mark_from_book, mark_from_trade
-from ..brokerage.broker_base import Broker
+from ..portfolio.marks import Marker, MarkPolicy
+from ..brokerage.broker_base import Broker, order_liquidity, order_slot
 from ..brokerage.open_orders import OpenOrderQueries
+from ..state.atomic import canonical_json
 from ..state.event_store import EventStore
 
 logger = logging.getLogger(__name__)
@@ -39,6 +44,31 @@ DEFAULT_SETTLEMENT_TIME = time(21, 0)
 REPLACEMENT_MAX_WAIT = timedelta(seconds=30)
 
 
+@dataclass(frozen=True, slots=True)
+class _ReplacementScope:
+    """The resting orders a signal replaces: those on its side, in every slot unless some are named."""
+    symbol: str
+    side: SignalType
+    slots: frozenset[str] | None
+
+    def covers(self, order: Order) -> bool:
+        return (
+            order.symbol == self.symbol
+            and order.side is self.side
+            and (self.slots is None or order_slot(order) in self.slots)
+        )
+
+
+def _replacement_scope(signal: Signal) -> _ReplacementScope | None:
+    metadata = signal.metadata or {}
+    if not (metadata.get(metadata_keys.REPLACE_ENTRY_ORDERS) or metadata.get(metadata_keys.REPLACE_EXIT_ORDERS)):
+        return None
+    slots = metadata.get(metadata_keys.REPLACE_ORDER_SLOTS)
+    if slots is not None:
+        slots = frozenset((slots,) if isinstance(slots, str) else map(str, slots))
+    return _ReplacementScope(signal.symbol, signal.signal_type, slots)
+
+
 @dataclass(slots=True)
 class _Replacement:
     """Orders held back until the resting orders they replace have gone."""
@@ -48,9 +78,8 @@ class _Replacement:
 
 class _LazyContexts:
     """
-    The risk and strategy contexts for one event, built on first use and shared by every signal
-    that event produces. One order book routinely yields several signals; building the contexts
-    per signal would make them the hot path.
+    The risk and strategy contexts for one event, built on first use and shared by its signals until
+    one sends an order. Building them per signal would make them the hot path.
     """
 
     __slots__ = ("_system", "_symbol", "_risk", "_strategy", "replaced")
@@ -60,7 +89,7 @@ class _LazyContexts:
         self._symbol = symbol
         self._risk: RiskContext | None = None
         self._strategy: StrategyContext | None = None
-        self.replaced: set[tuple[str, SignalType]] = set()
+        self.replaced: set[_ReplacementScope] = set()
 
     def invalidate(self) -> None:
         self._risk = None
@@ -79,6 +108,25 @@ class _LazyContexts:
         return self._strategy
 
 
+class _PriceHistory(Mapping[str, list[float]]):
+    """The closes recorded so far, each symbol's copied when it is asked for."""
+
+    __slots__ = ("_prices", "_lengths")
+
+    def __init__(self, prices: dict[str, list[float]]) -> None:
+        self._prices = prices
+        self._lengths = {symbol: len(closes) for symbol, closes in prices.items()}
+
+    def __getitem__(self, symbol: str) -> list[float]:
+        return self._prices[symbol][:self._lengths[symbol]]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._lengths)
+
+    def __len__(self) -> int:
+        return len(self._lengths)
+
+
 class ExecutionSystem:
     def __init__(
             self,
@@ -89,11 +137,12 @@ class ExecutionSystem:
             portfolio: Portfolio | None = None,
             broker: Broker | None = None,
             *,
-            mark_policy: MarkPolicy = MarkPolicy.MID,
+            mark_policy: Marker = MarkPolicy.MID,
             snapshot_interval: timedelta = timedelta(seconds=1),
             journal: EventStore | None = None,
             contracts: ContractRegistry | None = None,
             settlement_time: time = DEFAULT_SETTLEMENT_TIME,
+            replay_observed_at: bool = False,
     ) -> None:
 
         self.data_src = data_src
@@ -103,17 +152,23 @@ class ExecutionSystem:
         self.risk_manager = risk_manager
         self.portfolio = portfolio
         self.broker = broker
+        self._order_queries = broker if isinstance(broker, OpenOrderQueries) else None
         self.mark_policy = mark_policy
         self.snapshot_interval = snapshot_interval
         self.journal = journal
+        self._unidentified: Counter[str] = Counter()
         self.contracts = contracts if contracts is not None else ContractRegistry()
         self.settlement_time = settlement_time
+        # Holds a recorded print back from the marks and the strategy until its observed_at.
+        self.replay_observed_at = replay_observed_at
 
         self._price_history: dict[str, list[float]] = {}
         self._last_snapshot_at: datetime | None = None
         self._last_snapshot_version: int | None = None
         self._last_event_time: datetime | None = None
-        self._replacements: dict[tuple[str, SignalType], _Replacement] = {}
+        self._replacements: dict[_ReplacementScope, _Replacement] = {}
+        self._late_prints: list[tuple[datetime, int, PublicTrade]] = []
+        self._late_print_seq = itertools.count()
 
         if self.portfolio is not None and self.risk_manager is None:
             raise ValueError("A RiskManager has to be used in combination with a Portfolio.")
@@ -129,60 +184,73 @@ class ExecutionSystem:
 
         try:
             async for raw in self.data_src:
+                await self._process_late_prints(raw.time_stamp)
                 await self._expire_due(raw.time_stamp)
 
                 event: MarketEvent = raw
-                self._last_event_time = raw.time_stamp
                 if self.broker:
                     event = self.broker.on_market_event(raw)
+                await self._collect()
 
-                # Mark from the raw event, never from the broker's adjusted view.
-                if self.portfolio:
-                    self._mark(raw)
-
-                # price_history stays a bar series; the risk rules read it as one.
-                if isinstance(raw, Bar):
-                    self._record_price(raw)
-
-                # Collect fills from the broker and pass to portfolio
-                if self.broker and self.portfolio:
-                    await self._apply_fills(self.broker.get_fills())
-                    await self._apply_cash_flows(self.broker.get_cash_flows())
-
-                # Settle last: the position and the underlier price both have to be current.
-                if self.portfolio:
-                    await self._settle_expiries(raw.time_stamp)
-
-                self._send_replacements(raw.time_stamp)
-
-                contexts = _LazyContexts(self, raw.symbol)
-
-                for signal in self._signals_for(event, contexts):
-                    await self._emit(signal, contexts)
+                if not self._held_until_observed(raw):
+                    await self._process(raw, event, raw.time_stamp)
 
             self._flush_equity()
 
         except (KeyboardInterrupt, asyncio.CancelledError):
             self._flush_equity()
-            self.strategy.on_end()
-
-            if self.broker:
-                await self.broker.disconnect()
             print("ExecutionSystem: Execution interrupted by user.", file=sys.stderr)
-        except Exception as e:
-            self.strategy.on_end()
-
-            if self.broker:
-                await self.broker.disconnect()
-
-            raise e
         finally:
             self.strategy.on_end()
 
             if self.broker:
                 await self.broker.disconnect()
 
+    async def _process(self, raw: MarketEvent, event: MarketEvent, at: datetime) -> None:
+        """Mark from ``raw`` and let the strategy act on ``event``, the broker's view of it."""
+        self._last_event_time = at
+        # price_history stays a bar series; the risk rules read it as one.
+        if isinstance(raw, Bar):
+            self._record_price(raw)
+        else:
+            self.mark_policy.observe(raw)
+        if self.portfolio:
+            self._mark(raw, at)
+        # Settle last: the position and the underlier price both have to be current.
+        await self._settle_expiries(at)
+
+        await self._send_replacements(raw, at)
+
+        contexts = _LazyContexts(self, raw.symbol)
+        for signal in self._signals_for(event, contexts):
+            await self._emit(signal, contexts, raw)
+
+    def _held_until_observed(self, event: MarketEvent) -> bool:
+        if not self.replay_observed_at or not isinstance(event, PublicTrade):
+            return False
+        if event.effective_observed_at <= event.time_stamp:
+            return False
+        heapq.heappush(self._late_prints, (event.effective_observed_at, next(self._late_print_seq), event))
+        return True
+
+    async def _process_late_prints(self, until: datetime) -> None:
+        while self._late_prints and self._late_prints[0][0] <= until:
+            observed_at, _, trade = heapq.heappop(self._late_prints)
+            await self._expire_due(observed_at)
+            if self.broker:
+                self.broker.on_time(observed_at)
+            await self._process(trade, trade, observed_at)
+
     # ----- Fills ----- #
+
+    async def _collect(self) -> bool:
+        """Book the broker's new fills and cash flows, returning whether there were fills."""
+        if self.broker is None or self.portfolio is None:
+            return False
+        fills = self.broker.get_fills()
+        await self._apply_fills(fills)
+        await self._apply_cash_flows(self.broker.get_cash_flows())
+        return bool(fills)
 
     async def _apply_fills(self, fills: list[Fill]) -> None:
         """
@@ -196,12 +264,9 @@ class ExecutionSystem:
         if not fills:
             return
         for fill in fills:
-            if self.journal is not None and not self.journal.record(
-                "fill", _fill_payload(fill), observed_at=fill.time_stamp
-            ):
+            if not self._journalled("fill", _fill_payload(fill), fill.time_stamp):
                 continue
             await self.portfolio.process_fill(fill)
-            self._note_snapshot(fill.time_stamp)
             self._drop_replacement_after(fill)
             self._call_hook("on_fill", fill)
         if self.journal is not None:
@@ -212,14 +277,24 @@ class ExecutionSystem:
         if not flows:
             return
         for flow in flows:
-            if self.journal is not None and not self.journal.record(
-                "cash_flow", _cash_flow_payload(flow), observed_at=flow.time_stamp
-            ):
+            if not self._journalled("cash_flow", _cash_flow_payload(flow), flow.time_stamp):
                 continue
             await self.portfolio.process_cash_flow(flow)
-            self._note_snapshot(flow.time_stamp)
         if self.journal is not None:
             self.journal.commit()
+
+    def _journalled(self, event_type: str, payload: dict, at: datetime) -> bool:
+        """Journal what is about to be booked. ``False`` means an earlier run already booked it."""
+        if self.journal is None:
+            return True
+        if payload.get("execution_id") is None:
+            # Numbered so that identical records are each kept, and a later run numbers them alike.
+            key = event_type + canonical_json(payload)
+            occurrence = self._unidentified[key]
+            self._unidentified[key] += 1
+            if occurrence:
+                payload["occurrence"] = occurrence
+        return self.journal.record(event_type, payload, observed_at=at)
 
     async def _settle_expiries(self, until: datetime) -> None:
         """
@@ -230,14 +305,18 @@ class ExecutionSystem:
         """
         if self.portfolio is None:
             return
+        expired = [
+            (contract, quantity)
+            for symbol, quantity in self.portfolio.open_qty_by_symbol.items()
+            if (contract := self.contracts.get(symbol)).expiry is not None and self._expired(contract.expiry, until)
+        ]
+        if not expired:
+            return
         prices = self.portfolio.last_prices
-        for symbol, quantity in list(self.portfolio.open_qty_by_symbol.items()):
-            contract = self.contracts.get(symbol)
-            if contract.expiry is None or not self._expired(contract.expiry, until):
-                continue
+        for contract, quantity in expired:
             price = prices.get(contract.underlier)
             if price is None:
-                logger.warning("Cannot settle %s: no price for %s", symbol, contract.underlier)
+                logger.warning("Cannot settle %s: no price for %s", contract.symbol, contract.underlier)
                 continue
             await self._apply_fills(settlement_fills(contract, quantity, price, at=until))
 
@@ -258,68 +337,99 @@ class ExecutionSystem:
 
     # ----- Event routing ----- #
 
-    async def _emit(self, signal: Signal, contexts: _LazyContexts) -> None:
+    async def _emit(self, signal: Signal, contexts: _LazyContexts, event: MarketEvent | None = None) -> None:
         if self.sig_sink is not None:
             await self.sig_sink.on_signal(signal)
         if self.risk_manager is None:
             return
-        order: Order | None = self.risk_manager.evaluate(signal, contexts.risk)
-        if order is None or self.broker is None:
+        scope = None if self._order_queries is None else _replacement_scope(signal)
+        order: Order | None = self.risk_manager.evaluate(signal, self._risk_for(scope, contexts))
+        if self.broker is None:
             return
-        if not self._held_for_replacement(order, contexts):
-            self._submit(order)
+        if order is None:
+            if scope is None or scope in contexts.replaced or metadata_keys.TARGET_WEIGHT not in signal.metadata:
+                return
+            # A target weight is sized without the orders it replaces, so they are cancelled even if none is sent.
+            self._cancel_replaced(scope)
+        elif not self._held_for_replacement(order, scope, contexts):
+            await self._submit(order, event)
+        contexts.invalidate()
 
-    def _submit(self, order: Order) -> None:
+    async def _submit(self, order: Order, event: MarketEvent | None) -> None:
         broker_order_id = self.broker.submit(order)
         self._call_hook("on_order_accepted", order, broker_order_id)
+        # A taker can fill at once, and the next signal is judged on what it left.
+        if await self._collect() and event is not None:
+            self._mark(event, self._last_event_time)
 
-    def _held_for_replacement(self, order: Order, contexts: _LazyContexts) -> bool:
+    def _risk_for(self, scope: _ReplacementScope | None, contexts: _LazyContexts) -> RiskContext:
+        """The risk context without the orders a signal replaces."""
+        if scope is None or scope in contexts.replaced:
+            return contexts.risk
+        return replace(
+            contexts.risk,
+            open_orders=tuple(view for view in contexts.risk.open_orders if not scope.covers(view.order)),
+        )
+
+    def _held_for_replacement(self, order: Order, scope: _ReplacementScope | None, contexts: _LazyContexts) -> bool:
         """Cancel the resting orders ``order`` replaces, holding it while the venue still works one."""
-        metadata = order.metadata or {}
-        replaces = metadata.get(metadata_keys.REPLACE_ENTRY_ORDERS) or metadata.get(metadata_keys.REPLACE_EXIT_ORDERS)
-        if not replaces or not isinstance(self.broker, OpenOrderQueries):
+        if scope is None:
             return False
 
-        key = (order.symbol, order.side)
-        # Only an event's first order for a side cancels, so a ladder keeps all its rungs.
-        if key not in contexts.replaced:
-            contexts.replaced.add(key)
-            self._replacements.pop(key, None)
-            self.broker.cancel_open_orders(symbol=order.symbol, side=order.side)
-            contexts.invalidate()
-            still_working = self._resting_ids(key)
+        # Only an event's first order for a scope cancels, so a ladder keeps all its rungs.
+        if scope not in contexts.replaced:
+            contexts.replaced.add(scope)
+            self._cancel_replaced(scope)
+            still_working = self._resting_ids(scope)
             if still_working:
-                self._replacements[key] = _Replacement(still_working, [])
+                self._replacements[scope] = _Replacement(still_working, [])
 
-        replacement = self._replacements.get(key)
+        replacement = self._replacements.get(scope)
         if replacement is None:
             return False
         replacement.orders.append(order)
         return True
 
-    def _send_replacements(self, now: datetime) -> None:
-        for key, replacement in list(self._replacements.items()):
-            if now - replacement.orders[0].time_stamp >= REPLACEMENT_MAX_WAIT:
-                logger.warning("Dropping the replacement for %s %s: its cancel is unconfirmed", key[0], key[1].value)
-                del self._replacements[key]
+    def _cancel_replaced(self, scope: _ReplacementScope) -> None:
+        self._drop_held(scope)
+        self._order_queries.cancel_open_orders(symbol=scope.symbol, side=scope.side, order_slots=scope.slots)
+
+    def _drop_held(self, scope: _ReplacementScope) -> None:
+        """Drop the held orders a newer replacement supersedes."""
+        self._replacements.pop(scope, None)
+        for held_scope, replacement in list(self._replacements.items()):
+            replacement.orders = [order for order in replacement.orders if not scope.covers(order)]
+            if not replacement.orders:
+                del self._replacements[held_scope]
+
+    async def _send_replacements(self, event: MarketEvent, now: datetime) -> None:
+        for scope, replacement in list(self._replacements.items()):
+            # Sending an earlier one can book a fill that drops this one.
+            if self._replacements.get(scope) is not replacement:
                 continue
-            replacement.cancelling &= self._resting_ids(key)
+            if now - replacement.orders[0].time_stamp >= REPLACEMENT_MAX_WAIT:
+                logger.warning(
+                    "Dropping the replacement for %s %s: its cancel is unconfirmed", scope.symbol, scope.side.value
+                )
+                del self._replacements[scope]
+                continue
+            replacement.cancelling &= self._resting_ids(scope)
             if not replacement.cancelling:
-                del self._replacements[key]
+                del self._replacements[scope]
                 for order in replacement.orders:
-                    self._submit(order)
+                    await self._submit(order, event)
 
     def _drop_replacement_after(self, fill: Fill) -> None:
         """A replaced order that fills changes the position the held order was decided on."""
-        key = (fill.symbol, fill.side)
-        replacement = self._replacements.get(key)
-        if replacement is not None and fill.broker_order_id in replacement.cancelling:
-            logger.info("Dropping the replacement for %s %s: a replaced order filled", key[0], key[1].value)
-            del self._replacements[key]
+        for scope, replacement in list(self._replacements.items()):
+            if fill.broker_order_id in replacement.cancelling:
+                logger.info(
+                    "Dropping the replacement for %s %s: a replaced order filled", scope.symbol, scope.side.value
+                )
+                del self._replacements[scope]
 
-    def _resting_ids(self, key: tuple[str, SignalType]) -> set[str]:
-        symbol, side = key
-        return {view.broker_order_id for view in self._open_order_views(symbol) if view.side is side}
+    def _resting_ids(self, scope: _ReplacementScope) -> set[str]:
+        return {view.broker_order_id for view in self._open_order_views(scope.symbol) if scope.covers(view.order)}
 
     async def _expire_due(self, until: datetime) -> None:
         """
@@ -333,12 +443,14 @@ class ExecutionSystem:
             return
         # Only orders resting when the advance began are announced: a replacement carrying a stale
         # timestamp is due the moment it rests, and announcing it would loop.
-        announce = set(self._open_orders_by_id())
+        announce: set[str] | None = None
         while True:
             expires_at = self.broker.next_order_expiry_at()
             if expires_at is None or expires_at > until:
                 return
             resting = self._open_orders_by_id()
+            if announce is None:
+                announce = set(resting)
             expired = self.broker.expire_orders(now=expires_at)
             if not expired:
                 return
@@ -353,8 +465,7 @@ class ExecutionSystem:
                     await self._emit(signal, contexts)
 
     def _open_orders_by_id(self) -> dict[str, Order]:
-        views = getattr(self.broker, "open_order_views", None)
-        return {view.broker_order_id: view.order for view in views()} if callable(views) else {}
+        return {view.broker_order_id: view.order for view in self._open_order_views()}
 
     def _signals_for(self, event: MarketEvent, contexts: _LazyContexts) -> list[Signal]:
         match event:
@@ -378,27 +489,24 @@ class ExecutionSystem:
 
     # ----- Marking ----- #
 
-    def _mark(self, raw: MarketEvent) -> None:
+    def _mark(self, raw: MarketEvent, at: datetime) -> None:
+        """Mark from the raw event, never from the broker's adjusted view."""
         portfolio = self.portfolio
         if isinstance(raw, Bar):
             portfolio.update_equity(raw)
             self._note_snapshot(raw.time_stamp)
             return
 
-        symbol = raw.symbol
-        previous = portfolio.last_prices.get(symbol)
-        position = portfolio.open_qty_by_symbol.get(symbol, 0.0)
-        if isinstance(raw, OrderBook):
-            if not raw.is_two_sided():
-                return
-            price = mark_from_book(raw, previous_mark=previous, position_quantity=position, policy=self.mark_policy)
-        else:
-            price = mark_from_trade(raw, previous_mark=previous, position_quantity=position, policy=self.mark_policy)
+        price = self.mark_policy.price(
+            raw, at,
+            previous_mark=portfolio.last_prices.get(raw.symbol),
+            position_quantity=portfolio.open_qty_by_symbol.get(raw.symbol, 0.0),
+        )
         if price is None:
             return
 
-        portfolio.mark(symbol, price, raw.time_stamp)
-        self._maybe_snapshot(raw.time_stamp)
+        portfolio.mark(raw.symbol, price, at)
+        self._maybe_snapshot(at)
 
     def _flush_equity(self) -> None:
         """
@@ -441,9 +549,26 @@ class ExecutionSystem:
     # ----- Contexts ----- #
 
     def _open_order_views(self, symbol: str | None = None) -> tuple[OpenOrderView, ...]:
-        if isinstance(self.broker, OpenOrderQueries):
-            return tuple(self.broker.open_order_views(symbol))
-        return ()
+        return () if self._order_queries is None else tuple(self._order_queries.open_order_views(symbol))
+
+    def _committed_orders(self) -> tuple[OpenOrderView, ...]:
+        """The open orders, with held replacements in place of the orders they wait on."""
+        views = self._open_order_views()
+        if not self._replacements:
+            return views
+        cancelling = {order_id for held in self._replacements.values() for order_id in held.cancelling}
+        return tuple(view for view in views if view.broker_order_id not in cancelling) + tuple(
+            OpenOrderView(
+                broker_order_id="",
+                order=order,
+                remaining_quantity=order.quantity,
+                submitted_at=order.time_stamp,
+                limit_price=order.declared_limit_price,
+                liquidity=order_liquidity(order),
+            )
+            for held in self._replacements.values()
+            for order in held.orders
+        )
 
     def _build_strategy_context(self, symbol: str, risk: RiskContext) -> StrategyContext:
         position_quantity = 0.0
@@ -461,7 +586,7 @@ class ExecutionSystem:
             position_quantity=position_quantity,
             average_entry_price=average_entry_price,
             cash=cash,
-            open_orders=tuple(view for view in risk.open_orders if view.symbol == symbol),
+            open_orders=self._open_order_views(symbol),
             risk=risk,
         )
 
@@ -469,6 +594,7 @@ class ExecutionSystem:
         open_positions = 0
         open_qty_by_symbol: dict[str, float] = {}
         position_cost_by_symbol: dict[str, float] = {}
+        last_prices: dict[str, float] = {}
         peak_equity: float | None = None
         equity: float | None = None
         cash: float | None = None
@@ -477,18 +603,8 @@ class ExecutionSystem:
         if self.portfolio is not None:
             open_positions = int(self.portfolio.open_position_count)
             open_qty_by_symbol = dict(self.portfolio.open_qty_by_symbol)
-            position_cost_by_symbol = {
-                symbol: sum(
-                    float(trade.entry_price) * float(trade.size)
-                    for trade in trades.values()
-                )
-                for symbol, trades in getattr(
-                    self.portfolio,
-                    "_open_trades",
-                    {},
-                ).items()
-                if trades
-            }
+            position_cost_by_symbol = dict(self.portfolio.open_cost_by_symbol)
+            last_prices = dict(self.portfolio.last_prices)
             peak_equity = float(self.portfolio.peak_equity)
             equity = float(self.portfolio.current_equity)
             cash = float(self.portfolio.cash_balance)
@@ -504,12 +620,10 @@ class ExecutionSystem:
             peak_equity=peak_equity,
             current_equity=equity,
             cash=cash,
-            price_history=(
-                {symbol: list(prices) for symbol, prices in self._price_history.items()}
-                if self._price_history else None
-            ),
-            open_orders=self._open_order_views(),
+            price_history=_PriceHistory(self._price_history) if self._price_history else None,
+            open_orders=self._committed_orders(),
             contracts=self.contracts,
+            last_prices=last_prices,
         )
 
 

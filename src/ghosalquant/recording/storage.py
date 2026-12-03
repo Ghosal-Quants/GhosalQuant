@@ -161,7 +161,7 @@ class SegmentedParquetWriter:
         self.close()
 
     def _rotation_due(self) -> bool:
-        size = self._active_path.stat().st_size
+        size = os.fstat(self._file.fileno()).st_size
         if size >= self.rotate_bytes:
             return True
         age = time.monotonic() - self._opened_monotonic
@@ -276,10 +276,9 @@ def iter_stream_records_with_provenance(logical_path: str | Path) -> Iterator[St
         rows = (
             _iter_parquet_records(source_path)
             if source_path.suffix == ".parquet"
-            else _iter_jsonl_records(source_path)
+            else ((line, _record_digest(value), value) for line, value in _iter_jsonl_records(source_path))
         )
-        for source_line, value in rows:
-            digest = hashlib.sha256(canonical_record_json(value).encode("utf-8")).digest()
+        for source_line, digest, value in rows:
             if digest in seen:
                 continue
             seen.add(digest)
@@ -419,6 +418,10 @@ def record_time(value: Mapping[str, Any]) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
+def _record_digest(value: Mapping[str, Any]) -> bytes:
+    return hashlib.sha256(canonical_record_json(value).encode("utf-8")).digest()
+
+
 def record_time_text(value: Mapping[str, Any]) -> str:
     for field in CLOCK_FIELDS:
         found = value.get(field)
@@ -439,7 +442,7 @@ def _profile_jsonl(path: Path) -> dict[str, Any]:
         if value is None:
             continue
         rows += 1
-        records_digest.update(hashlib.sha256(canonical_record_json(value).encode("utf-8")).digest())
+        records_digest.update(_record_digest(value))
         stamp = record_time_text(value)
         if stamp:
             first_observed_at = first_observed_at or stamp
@@ -535,13 +538,13 @@ def _truncate_torn_tail(path: Path) -> None:
         handle.truncate(0)
 
 
-def _iter_parquet_records(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+def _iter_parquet_records(path: Path) -> Iterator[tuple[int, bytes, dict[str, Any]]]:
     # Closed explicitly: an open segment holds a lock on Windows, and a reader still holding one
     # stops the writer sealing or replacing that file.
     with pq.ParquetFile(path) as parquet:
-        for batch in parquet.iter_batches(columns=["source_line", "record_json"]):
-            for row in batch.to_pylist():
-                yield int(row["source_line"]), json.loads(row["record_json"])
+        for batch in parquet.iter_batches(columns=["source_line", "record_sha256", "record_json"]):
+            for source_line, digest, record in zip(*(column.to_pylist() for column in batch.columns)):
+                yield source_line, bytes.fromhex(digest), json.loads(record)
 
 
 def _last_jsonl_record(path: Path) -> dict[str, Any] | None:

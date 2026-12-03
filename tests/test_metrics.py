@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -121,6 +122,59 @@ def test_dataframe_and_equity_points_agree():
     assert from_points == from_frame
 
 
+def test_deposits_and_withdrawals_are_not_returns():
+    curve = _curve([100.0, 110.0, 160.0, 144.0, 94.0])
+    deposits = [(START + timedelta(days=2), 50.0), (START + timedelta(days=3, hours=1), -50.0)]
+
+    metrics = risk_adjusted_metrics(curve, deposits=deposits)
+
+    untouched = risk_adjusted_metrics(_curve([100.0, 110.0, 110.0, 99.0, 99.0]))
+    assert metrics == {key: pytest.approx(value) for key, value in untouched.items()}
+    from_frame = risk_adjusted_metrics(_frame(curve), deposits=deposits)
+    assert metrics == {key: pytest.approx(value) for key, value in from_frame.items()}
+
+
+def test_deposits_and_curves_without_a_timezone_are_in_utc():
+    aware = _curve([100.0, 110.0, 160.0])
+    naive = [replace(point, time_stamp=point.time_stamp.replace(tzinfo=None)) for point in aware]
+    at = START + timedelta(days=2)
+
+    results = [
+        risk_adjusted_metrics(curve, deposits=[(stamp, 50.0)])
+        for curve in (aware, naive, _frame(naive)) for stamp in (at, at.replace(tzinfo=None))
+    ]
+    assert all(result == {key: pytest.approx(value) for key, value in results[0].items()} for result in results)
+
+
+def test_money_the_curve_starts_with_is_not_a_deposit():
+    curve = _curve([100.0, 110.0])
+
+    assert risk_adjusted_metrics(curve, deposits=[(START, 100.0)]) == risk_adjusted_metrics(curve)
+
+
+def test_an_account_opened_empty_has_the_returns_since_it_was_funded():
+    metrics = risk_adjusted_metrics(
+        _curve([0.0, 100.0, 110.0, 99.0]), deposits=[(START + timedelta(days=1), 100.0)],
+    )
+
+    assert risk_adjusted_metrics(_curve([0.0, 0.0]), deposits=[(START, 100.0)])["return_observations"] == 0
+
+    flat_first = risk_adjusted_metrics(_curve([100.0, 100.0, 110.0, 99.0]))
+    assert metrics == {key: pytest.approx(value) for key, value in flat_first.items()}
+
+
+def test_an_account_emptied_and_funded_again_keeps_its_returns():
+    metrics = risk_adjusted_metrics(
+        _curve([100.0, 110.0, 0.0, 50.0, 55.0]),
+        deposits=[(START + timedelta(days=2), -110.0), (START + timedelta(days=3), 50.0)],
+    )
+
+    assert metrics["annualized_return_pct"] == pytest.approx(
+        risk_adjusted_metrics(_curve([100.0, 110.0, 110.0, 110.0, 121.0]))["annualized_return_pct"]
+    )
+    assert metrics["max_drawdown"] == 0.0
+
+
 def test_dataframe_is_sorted_and_coerced():
     frame = _frame(_curve([100.0, 90.0, 120.0]))
     shuffled = frame.iloc[::-1].reset_index(drop=True)
@@ -184,6 +238,23 @@ def test_all_comparators():
                                             ("<", 6.0, True), ("<=", 5.0, True), ("<=", 4.0, False)):
         spec = [GateSpec("x", MetricRef("x"), comparator, threshold)]
         assert evaluate_gates(metrics, spec).passed is expected
+
+
+def test_a_metric_that_has_no_value_fails_its_gate():
+    evaluation = evaluate_gates({"sharpe_ratio": None}, [GateSpec("sharpe", MetricRef("sharpe_ratio"), ">=", 1.0)])
+
+    assert not evaluation.passed
+    assert "sharpe: n/a >= 1.0000" in str(evaluation)
+
+
+def test_a_gate_against_a_metric_that_has_no_value_fails():
+    evaluation = evaluate_gates(
+        {"pnl": 5.0, "benchmark": None},
+        [GateSpec("beats", MetricRef("pnl"), "<", MetricRef("benchmark"), magnitude=True)],
+    )
+
+    assert not evaluation.passed
+    assert evaluation.failures[0].threshold is None
 
 
 def test_unknown_comparator_and_missing_metric_are_errors():
