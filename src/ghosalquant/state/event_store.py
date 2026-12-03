@@ -164,7 +164,7 @@ class EventStore(Generic[T]):
         if event_type is not None:
             query += " WHERE event_type = ?"
             parameters = (event_type,)
-        query += " ORDER BY observed_at, event_key"
+        query += " ORDER BY observed_at, rowid"
         return [_event(row) for row in self.connection.execute(query, parameters)]
 
     def event_counts(self, *, classification: str | None = None) -> dict[str, int]:
@@ -215,7 +215,9 @@ class EventStore(Generic[T]):
     def __enter__(self) -> "EventStore[T]":
         return self
 
-    def __exit__(self, *_exc) -> None:
+    def __exit__(self, exc_type, *_exc) -> None:
+        if exc_type is not None:
+            self.rollback()
         self.close()
 
     def _require_metadata(self, key: str, value: str) -> None:
