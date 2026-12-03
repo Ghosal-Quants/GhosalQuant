@@ -6,6 +6,7 @@ import pytest
 from ghosalquant.brokerage.open_orders import OpenOrderQueries
 from ghosalquant.brokerage.order_book_sim import OrderBookSimBroker
 from ghosalquant.core import metadata_keys
+from ghosalquant.core.contracts import Contract, ContractRegistry
 from ghosalquant.core.types import (
     BookLevel,
     Liquidity,
@@ -257,6 +258,16 @@ def test_a_maker_order_that_crosses_on_arrival_takes_the_level_as_a_taker():
     assert (fill.price, fill.quantity, fill.liquidity) == (100.0, 2.0, Liquidity.TAKER)
     assert fill.commission == pytest.approx(100.0 * 2.0 * 0.005)
     assert broker.open_order_views("TEST")[0].remaining_quantity == 1.0
+
+
+def test_fees_are_charged_on_what_a_contract_is_worth():
+    contracts = ContractRegistry([Contract("TEST", "TEST", multiplier=100.0)])
+    broker = _broker(taker_fee_bps=20.0, contracts=contracts)
+    broker.on_order_book(_book(0, [(9.0, 5)], [(10.0, 5)]))
+    broker.submit(_order(0, SignalType.BUY, 2.0, 10.0, Liquidity.TAKER))
+
+    fill, = broker.get_fills()
+    assert fill.commission == pytest.approx(2.0 * 10.0 * 100.0 * 20 / 10_000)
 
 
 def test_a_venue_model_sees_each_fill_as_it_is_booked():

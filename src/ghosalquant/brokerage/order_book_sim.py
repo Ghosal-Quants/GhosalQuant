@@ -1,3 +1,4 @@
+from ..core.contracts import ContractRegistry
 from ..core.types import OrderBook
 from .commissions import MakerTakerCommission
 from .fills import QueueAwareFill
@@ -27,6 +28,7 @@ class OrderBookSimBroker(SimulatedBroker):
         public_trade_participation: float = 1.0,
         lot_size: float | None = None,
         model_queue_position: bool = True,
+        contracts: ContractRegistry | None = None,
         min_latency_ms: int = 0,
         max_latency_ms: int = 0,
         reject_probability: float = 0.0,
@@ -41,6 +43,7 @@ class OrderBookSimBroker(SimulatedBroker):
                 model_queue_position=model_queue_position,
             ),
             commission=MakerTakerCommission(maker_rebate_bps=maker_rebate_bps, taker_fee_bps=taker_fee_bps),
+            contracts=contracts,
             min_latency_ms=min_latency_ms,
             max_latency_ms=max_latency_ms,
             reject_probability=reject_probability,
