@@ -2,7 +2,7 @@ import asyncio
 import logging
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 
 from ..core import metadata_keys
@@ -27,7 +27,7 @@ from ..risk.risk_manager import RiskManager
 from ..risk.types import RiskContext
 from ..portfolio.portfolio_base import Portfolio
 from ..portfolio.marks import MarkPolicy, mark_from_book, mark_from_trade
-from ..brokerage.broker_base import Broker
+from ..brokerage.broker_base import Broker, order_liquidity, order_slot
 from ..brokerage.open_orders import OpenOrderQueries
 from ..state.atomic import canonical_json
 from ..state.event_store import EventStore
@@ -39,6 +39,31 @@ DEFAULT_SETTLEMENT_TIME = time(21, 0)
 
 # A replacement held longer than this is a stale decision, so it is dropped.
 REPLACEMENT_MAX_WAIT = timedelta(seconds=30)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplacementScope:
+    """The resting orders a signal replaces: those on its side, in every slot unless some are named."""
+    symbol: str
+    side: SignalType
+    slots: frozenset[str] | None
+
+    def covers(self, order: Order) -> bool:
+        return (
+            order.symbol == self.symbol
+            and order.side is self.side
+            and (self.slots is None or order_slot(order) in self.slots)
+        )
+
+
+def _replacement_scope(signal: Signal) -> _ReplacementScope | None:
+    metadata = signal.metadata or {}
+    if not (metadata.get(metadata_keys.REPLACE_ENTRY_ORDERS) or metadata.get(metadata_keys.REPLACE_EXIT_ORDERS)):
+        return None
+    slots = metadata.get(metadata_keys.REPLACE_ORDER_SLOTS)
+    if slots is not None:
+        slots = frozenset((slots,) if isinstance(slots, str) else map(str, slots))
+    return _ReplacementScope(signal.symbol, signal.signal_type, slots)
 
 
 @dataclass(slots=True)
@@ -61,7 +86,7 @@ class _LazyContexts:
         self._symbol = symbol
         self._risk: RiskContext | None = None
         self._strategy: StrategyContext | None = None
-        self.replaced: set[tuple[str, SignalType]] = set()
+        self.replaced: set[_ReplacementScope] = set()
 
     def invalidate(self) -> None:
         self._risk = None
@@ -104,6 +129,7 @@ class ExecutionSystem:
         self.risk_manager = risk_manager
         self.portfolio = portfolio
         self.broker = broker
+        self._order_queries = broker if isinstance(broker, OpenOrderQueries) else None
         self.mark_policy = mark_policy
         self.snapshot_interval = snapshot_interval
         self.journal = journal
@@ -115,7 +141,7 @@ class ExecutionSystem:
         self._last_snapshot_at: datetime | None = None
         self._last_snapshot_version: int | None = None
         self._last_event_time: datetime | None = None
-        self._replacements: dict[tuple[str, SignalType], _Replacement] = {}
+        self._replacements: dict[_ReplacementScope, _Replacement] = {}
 
         if self.portfolio is not None and self.risk_manager is None:
             raise ValueError("A RiskManager has to be used in combination with a Portfolio.")
@@ -261,10 +287,16 @@ class ExecutionSystem:
             await self.sig_sink.on_signal(signal)
         if self.risk_manager is None:
             return
-        order: Order | None = self.risk_manager.evaluate(signal, contexts.risk)
-        if order is None or self.broker is None:
+        scope = None if self._order_queries is None else _replacement_scope(signal)
+        order: Order | None = self.risk_manager.evaluate(signal, self._risk_for(scope, contexts))
+        if self.broker is None:
             return
-        if not self._held_for_replacement(order, contexts):
+        if order is None:
+            if scope is None or scope in contexts.replaced or metadata_keys.TARGET_WEIGHT not in signal.metadata:
+                return
+            # A target weight is sized without the orders it replaces, so they are cancelled even if none is sent.
+            self._cancel_replaced(scope)
+        elif not self._held_for_replacement(order, scope, contexts):
             await self._submit(order, event)
         contexts.invalidate()
 
@@ -275,55 +307,74 @@ class ExecutionSystem:
         if await self._collect() and event is not None:
             self._mark(event)
 
-    def _held_for_replacement(self, order: Order, contexts: _LazyContexts) -> bool:
+    def _risk_for(self, scope: _ReplacementScope | None, contexts: _LazyContexts) -> RiskContext:
+        """The risk context without the orders a signal replaces."""
+        if scope is None or scope in contexts.replaced:
+            return contexts.risk
+        return replace(
+            contexts.risk,
+            open_orders=tuple(view for view in contexts.risk.open_orders if not scope.covers(view.order)),
+        )
+
+    def _held_for_replacement(self, order: Order, scope: _ReplacementScope | None, contexts: _LazyContexts) -> bool:
         """Cancel the resting orders ``order`` replaces, holding it while the venue still works one."""
-        metadata = order.metadata or {}
-        replaces = metadata.get(metadata_keys.REPLACE_ENTRY_ORDERS) or metadata.get(metadata_keys.REPLACE_EXIT_ORDERS)
-        if not replaces or not isinstance(self.broker, OpenOrderQueries):
+        if scope is None:
             return False
 
-        key = (order.symbol, order.side)
-        # Only an event's first order for a side cancels, so a ladder keeps all its rungs.
-        if key not in contexts.replaced:
-            contexts.replaced.add(key)
-            self._replacements.pop(key, None)
-            self.broker.cancel_open_orders(symbol=order.symbol, side=order.side)
-            still_working = self._resting_ids(key)
+        # Only an event's first order for a scope cancels, so a ladder keeps all its rungs.
+        if scope not in contexts.replaced:
+            contexts.replaced.add(scope)
+            self._cancel_replaced(scope)
+            still_working = self._resting_ids(scope)
             if still_working:
-                self._replacements[key] = _Replacement(still_working, [])
+                self._replacements[scope] = _Replacement(still_working, [])
 
-        replacement = self._replacements.get(key)
+        replacement = self._replacements.get(scope)
         if replacement is None:
             return False
         replacement.orders.append(order)
         return True
 
+    def _cancel_replaced(self, scope: _ReplacementScope) -> None:
+        self._drop_held(scope)
+        self._order_queries.cancel_open_orders(symbol=scope.symbol, side=scope.side, order_slots=scope.slots)
+
+    def _drop_held(self, scope: _ReplacementScope) -> None:
+        """Drop the held orders a newer replacement supersedes."""
+        self._replacements.pop(scope, None)
+        for held_scope, replacement in list(self._replacements.items()):
+            replacement.orders = [order for order in replacement.orders if not scope.covers(order)]
+            if not replacement.orders:
+                del self._replacements[held_scope]
+
     async def _send_replacements(self, event: MarketEvent) -> None:
-        for key, replacement in list(self._replacements.items()):
+        for scope, replacement in list(self._replacements.items()):
             # Sending an earlier one can book a fill that drops this one.
-            if self._replacements.get(key) is not replacement:
+            if self._replacements.get(scope) is not replacement:
                 continue
             if event.time_stamp - replacement.orders[0].time_stamp >= REPLACEMENT_MAX_WAIT:
-                logger.warning("Dropping the replacement for %s %s: its cancel is unconfirmed", key[0], key[1].value)
-                del self._replacements[key]
+                logger.warning(
+                    "Dropping the replacement for %s %s: its cancel is unconfirmed", scope.symbol, scope.side.value
+                )
+                del self._replacements[scope]
                 continue
-            replacement.cancelling &= self._resting_ids(key)
+            replacement.cancelling &= self._resting_ids(scope)
             if not replacement.cancelling:
-                del self._replacements[key]
+                del self._replacements[scope]
                 for order in replacement.orders:
                     await self._submit(order, event)
 
     def _drop_replacement_after(self, fill: Fill) -> None:
         """A replaced order that fills changes the position the held order was decided on."""
-        key = (fill.symbol, fill.side)
-        replacement = self._replacements.get(key)
-        if replacement is not None and fill.broker_order_id in replacement.cancelling:
-            logger.info("Dropping the replacement for %s %s: a replaced order filled", key[0], key[1].value)
-            del self._replacements[key]
+        for scope, replacement in list(self._replacements.items()):
+            if fill.broker_order_id in replacement.cancelling:
+                logger.info(
+                    "Dropping the replacement for %s %s: a replaced order filled", scope.symbol, scope.side.value
+                )
+                del self._replacements[scope]
 
-    def _resting_ids(self, key: tuple[str, SignalType]) -> set[str]:
-        symbol, side = key
-        return {view.broker_order_id for view in self._open_order_views(symbol) if view.side is side}
+    def _resting_ids(self, scope: _ReplacementScope) -> set[str]:
+        return {view.broker_order_id for view in self._open_order_views(scope.symbol) if scope.covers(view.order)}
 
     async def _expire_due(self, until: datetime) -> None:
         """
@@ -445,9 +496,26 @@ class ExecutionSystem:
     # ----- Contexts ----- #
 
     def _open_order_views(self, symbol: str | None = None) -> tuple[OpenOrderView, ...]:
-        if isinstance(self.broker, OpenOrderQueries):
-            return tuple(self.broker.open_order_views(symbol))
-        return ()
+        return () if self._order_queries is None else tuple(self._order_queries.open_order_views(symbol))
+
+    def _committed_orders(self) -> tuple[OpenOrderView, ...]:
+        """The open orders, with held replacements in place of the orders they wait on."""
+        views = self._open_order_views()
+        if not self._replacements:
+            return views
+        cancelling = {order_id for held in self._replacements.values() for order_id in held.cancelling}
+        return tuple(view for view in views if view.broker_order_id not in cancelling) + tuple(
+            OpenOrderView(
+                broker_order_id="",
+                order=order,
+                remaining_quantity=order.quantity,
+                submitted_at=order.time_stamp,
+                limit_price=order.declared_limit_price,
+                liquidity=order_liquidity(order),
+            )
+            for held in self._replacements.values()
+            for order in held.orders
+        )
 
     def _build_strategy_context(self, symbol: str, risk: RiskContext) -> StrategyContext:
         position_quantity = 0.0
@@ -465,7 +533,7 @@ class ExecutionSystem:
             position_quantity=position_quantity,
             average_entry_price=average_entry_price,
             cash=cash,
-            open_orders=tuple(view for view in risk.open_orders if view.symbol == symbol),
+            open_orders=self._open_order_views(symbol),
             risk=risk,
         )
 
@@ -501,7 +569,7 @@ class ExecutionSystem:
                 {symbol: list(prices) for symbol, prices in self._price_history.items()}
                 if self._price_history else None
             ),
-            open_orders=self._open_order_views(),
+            open_orders=self._committed_orders(),
             contracts=self.contracts,
         )
 
