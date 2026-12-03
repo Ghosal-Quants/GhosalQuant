@@ -63,6 +63,7 @@ class RiskContext:
     price_history: dict[str, list[float]] | None = None # recent close prices per symbol
     open_orders: tuple[OpenOrderView, ...] = ()
     contracts: ContractRegistry = field(default_factory=ContractRegistry)
+    last_prices: dict[str, float] = field(default_factory=dict)
 
 class RiskRule(Protocol):
     def apply(self, draft: OrderDraft, context: RiskContext) -> bool:

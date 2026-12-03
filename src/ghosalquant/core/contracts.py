@@ -36,10 +36,14 @@ class Contract:
     strike: float | None = None
     expiry: date | None = None
     settlement: Settlement = Settlement.PHYSICAL
+    # The share of its value a position posts as margin; 1 is fully paid.
+    initial_margin: float = 1.0
 
     def __post_init__(self) -> None:
         if self.multiplier <= 0.0:
             raise ValueError("Contract multiplier must be > 0")
+        if self.initial_margin <= 0.0:
+            raise ValueError("Contract initial_margin must be > 0")
         if self.strike is not None and self.strike <= 0.0:
             raise ValueError("Contract strike must be > 0")
         if self.right is not None and (self.strike is None or self.expiry is None):

@@ -4,6 +4,7 @@ from typing import Iterable
 
 from ..core import metadata_keys
 from ..core.types import Signal, SignalType, Order
+from ..risk.buying_power import affordable_quantity
 from ..risk.sizing import current_equity
 from ..risk.types import OrderDraft, RiskRule, RiskContext
 
@@ -74,20 +75,22 @@ class RiskManager:
         delta_qty = target_qty - held_qty - resting_qty
         draft.metadata[metadata_keys.TARGET_QUANTITY] = target_qty
 
-        # The portfolio refuses a fill it can't pay for, so size the buy to what cash covers.
+        # The venue refuses a buy the account can't carry.
         if delta_qty > _QTY_EPS and context.cash is not None:
-            affordable = self._affordable_buy(draft.symbol, held_qty, unit_cost, equity, context)
+            affordable = affordable_quantity(
+                draft.symbol, SignalType.BUY, draft.price, context, reserve=self.cash_buffer * equity
+            )
             if affordable < delta_qty:
                 if affordable <= _QTY_EPS and held_qty <= _QTY_EPS:
                     self._warn_once(
                         draft.symbol, "no_cash",
-                        "RiskManager dropped %s buy: cash %.2f covers none of it after keeping "
-                        "%.1f%% of equity in cash (RISK.cash_buffer)",
+                        "RiskManager dropped %s buy: cash %.2f covers none of it after positions, resting orders "
+                        "and %.1f%% of equity kept in cash (RISK.cash_buffer)",
                         draft.symbol, context.cash, self.cash_buffer * 100.0,
                     )
                 else:
                     logger.info(
-                        "RiskManager trimmed %s buy from %.6g to %.6g, what cash covers",
+                        "RiskManager trimmed %s buy from %.6g to %.6g, what the account can carry",
                         draft.symbol, delta_qty, affordable,
                     )
                 delta_qty = affordable
@@ -99,20 +102,6 @@ class RiskManager:
         draft.side = SignalType.BUY if delta_qty > 0.0 else SignalType.SELL
         draft.quantity = abs(delta_qty)
         return True
-
-    def _affordable_buy(
-            self, symbol: str, held_qty: float, unit_cost: float, equity: float, context: RiskContext,
-    ) -> float:
-        """The largest buy of ``symbol`` cash pays for, after resting buys and the buffer."""
-        # Buying back a short only closes it, which the portfolio never refuses for cash.
-        covering = max(0.0, -held_qty)
-        resting_cost = sum(
-            view.notional * context.contracts.get(view.symbol).multiplier
-            for view in context.open_orders
-            if view.side is SignalType.BUY
-        )
-        spare = context.cash - self.cash_buffer * equity - resting_cost - covering * unit_cost
-        return covering + max(0.0, spare / unit_cost)
 
     def evaluate(self, signal: Signal, context: RiskContext) -> Order | None:
         metadata = {} if signal.metadata is None else dict(signal.metadata)
@@ -150,7 +139,7 @@ class RiskManager:
             return None
 
         # Zero is normal: a target weight the position already meets.
-        if draft.quantity <= 0:
+        if draft.quantity <= _QTY_EPS:
             return None
 
         return Order(
