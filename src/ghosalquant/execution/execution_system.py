@@ -28,7 +28,7 @@ from ..execution.sinks import SignalSink
 from ..risk.risk_manager import RiskManager
 from ..risk.types import RiskContext
 from ..portfolio.portfolio_base import Portfolio
-from ..portfolio.marks import MarkPolicy, mark_from_book, mark_from_trade
+from ..portfolio.marks import Marker, MarkPolicy
 from ..brokerage.broker_base import Broker, order_liquidity, order_slot
 from ..brokerage.open_orders import OpenOrderQueries
 from ..state.atomic import canonical_json
@@ -117,7 +117,7 @@ class ExecutionSystem:
             portfolio: Portfolio | None = None,
             broker: Broker | None = None,
             *,
-            mark_policy: MarkPolicy = MarkPolicy.MID,
+            mark_policy: Marker = MarkPolicy.MID,
             snapshot_interval: timedelta = timedelta(seconds=1),
             journal: EventStore | None = None,
             contracts: ContractRegistry | None = None,
@@ -192,6 +192,8 @@ class ExecutionSystem:
         # price_history stays a bar series; the risk rules read it as one.
         if isinstance(raw, Bar):
             self._record_price(raw)
+        else:
+            self.mark_policy.observe(raw)
         if self.portfolio:
             self._mark(raw, at)
         # Settle last: the position and the underlier price both have to be current.
@@ -469,19 +471,15 @@ class ExecutionSystem:
             self._note_snapshot(raw.time_stamp)
             return
 
-        symbol = raw.symbol
-        previous = portfolio.last_prices.get(symbol)
-        position = portfolio.open_qty_by_symbol.get(symbol, 0.0)
-        if isinstance(raw, OrderBook):
-            if not raw.is_two_sided():
-                return
-            price = mark_from_book(raw, previous_mark=previous, position_quantity=position, policy=self.mark_policy)
-        else:
-            price = mark_from_trade(raw, previous_mark=previous, position_quantity=position, policy=self.mark_policy)
+        price = self.mark_policy.price(
+            raw, at,
+            previous_mark=portfolio.last_prices.get(raw.symbol),
+            position_quantity=portfolio.open_qty_by_symbol.get(raw.symbol, 0.0),
+        )
         if price is None:
             return
 
-        portfolio.mark(symbol, price, at)
+        portfolio.mark(raw.symbol, price, at)
         self._maybe_snapshot(at)
 
     def _flush_equity(self) -> None:

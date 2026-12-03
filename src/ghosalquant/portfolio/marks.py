@@ -1,4 +1,6 @@
+from datetime import datetime
 from enum import Enum
+from typing import Protocol
 
 from ..core.types import OrderBook, PublicTrade
 
@@ -18,6 +20,46 @@ class MarkPolicy(str, Enum):
     MID = "mid"
     CONSERVATIVE = "conservative"
     BARS = "bars"
+
+    def observe(self, event: OrderBook | PublicTrade) -> None:
+        return None
+
+    def price(
+        self,
+        event: OrderBook | PublicTrade,
+        at: datetime,
+        *,
+        previous_mark: float | None,
+        position_quantity: float,
+    ) -> float | None:
+        if isinstance(event, OrderBook):
+            if not event.is_two_sided():
+                return None
+            return mark_from_book(
+                event, previous_mark=previous_mark, position_quantity=position_quantity, policy=self
+            )
+        return mark_from_trade(
+            event, previous_mark=previous_mark, position_quantity=position_quantity, policy=self
+        )
+
+
+class Marker(Protocol):
+    """Values positions from books and prints. ``MarkPolicy`` and ``FairValueMarks`` are markers."""
+
+    def observe(self, event: OrderBook | PublicTrade) -> None:
+        """Called once per event, before it is priced."""
+        ...
+
+    def price(
+        self,
+        event: OrderBook | PublicTrade,
+        at: datetime,
+        *,
+        previous_mark: float | None,
+        position_quantity: float,
+    ) -> float | None:
+        """The mark at ``at``, or ``None`` to keep the previous one. Can be called again for one event."""
+        ...
 
 
 def mark_from_book(

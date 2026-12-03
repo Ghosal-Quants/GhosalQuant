@@ -178,6 +178,7 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 - `BasicPortfolio`: signed positions, LIFO lots, commissions, de-duplication of fills by `execution_id`, and
   `adopt()` to start from a live account's cash and positions. It refuses a buy fill it can't afford, with a
   warning.
+- `FairValueMarks`: a `mark_policy` for markets that trade rarely.
 - `PortfolioValuationEngine`: marked NAV, liquidation equity into displayed bids, and a risk equity capped at cost.
 - `hedging` gives net delta and gamma per underlier and the hedge quantity; `attribution` splits a position's change
   in value into its causes.
