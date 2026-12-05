@@ -109,6 +109,22 @@ def test_sealed_segment_is_preferred_over_a_stale_copy_of_its_log(tmp_path):
     assert stale not in storage.stream_source_files(path)
 
 
+def test_a_log_beside_segments_is_read_in_time_order(tmp_path):
+    path = tmp_path / "stream.jsonl"
+    segments = storage.segments_dir_for(path)
+    segments.mkdir()
+    for minutes, index in ((0, 1), (5, 3)):
+        opened = T0 + timedelta(minutes=minutes)
+        (segments / f"segment-{opened:%Y%m%dT%H%M%S%f}-{index:08x}.jsonl").write_text(
+            json.dumps({"observed_at": opened.isoformat(), "index": index}) + "\n", encoding="utf-8"
+        )
+    path.write_text(
+        json.dumps({"observed_at": (T0 + timedelta(minutes=2)).isoformat(), "index": 2}) + "\n", encoding="utf-8"
+    )
+
+    assert [row["index"] for row in storage.iter_stream_records(path)] == [1, 2, 3]
+
+
 def test_duplicated_records_are_not_counted_twice(tmp_path):
     path = tmp_path / "stream.jsonl"
     with storage.SegmentedParquetWriter(path) as writer:
