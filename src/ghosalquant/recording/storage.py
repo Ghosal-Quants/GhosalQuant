@@ -239,24 +239,29 @@ def discover_logical_streams(root: str | Path) -> list[Path]:
 
 
 def stream_source_files(logical_path: str | Path) -> list[Path]:
-    """The files backing a stream, sealed segments preferred over their unsealed logs."""
-    logical = Path(logical_path)
-    paths: list[Path] = []
-    if logical.is_file():
-        paths.append(logical)
-    segments_dir = segments_dir_for(logical)
-    if not segments_dir.is_dir():
-        return paths
+    """
+    The files backing a stream in time order, sealed segments preferred over their unsealed logs.
 
-    by_stem: dict[str, dict[str, Path]] = {}
-    for path in segments_dir.glob("segment-*"):
-        if not path.is_file() or path.suffix not in {".jsonl", ".parquet"}:
-            continue
-        by_stem.setdefault(path.stem, {})[path.suffix] = path
-    for stem in sorted(by_stem):
-        variants = by_stem[stem]
-        paths.append(variants.get(".parquet") or variants[".jsonl"])
-    return paths
+    A log beside the segments goes before the first one opened after its first record.
+    """
+    logical = Path(logical_path)
+    segments: list[Path] = []
+    segments_dir = segments_dir_for(logical)
+    if segments_dir.is_dir():
+        by_stem: dict[str, dict[str, Path]] = {}
+        for path in segments_dir.glob("segment-*"):
+            if not path.is_file() or path.suffix not in {".jsonl", ".parquet"}:
+                continue
+            by_stem.setdefault(path.stem, {})[path.suffix] = path
+        segments = [by_stem[stem].get(".parquet") or by_stem[stem][".jsonl"] for stem in sorted(by_stem)]
+    if not logical.is_file():
+        return segments
+
+    started = _first_record_time(logical) if segments else None
+    before = 0 if started is None else sum(
+        1 for path in segments if (opened := _segment_opened_at(path)) is not None and opened <= started
+    )
+    return [*segments[:before], logical, *segments[before:]]
 
 
 def iter_stream_records(logical_path: str | Path) -> Iterator[dict[str, Any]]:
@@ -608,3 +613,15 @@ def _unlock(handle) -> None:
 
 def _segment_id() -> str:
     return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}-{uuid4().hex[:8]}"
+
+
+def _segment_opened_at(path: Path) -> datetime | None:
+    try:
+        return datetime.strptime(path.stem[len("segment-"):][:15], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _first_record_time(path: Path) -> datetime | None:
+    first = next(_iter_jsonl_records(path), None)
+    return None if first is None else record_time(first[1])
