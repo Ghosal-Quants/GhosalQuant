@@ -18,6 +18,8 @@ DEFAULT_ROTATE_SECONDS = 24 * 60 * 60
 DEFAULT_MIN_AGE_ROTATION_BYTES = 1024 * 1024
 DEFAULT_BATCH_ROWS = 4096
 SEGMENT_SCHEMA_VERSION = 1
+# A segment's name starts with when its records start, in UTC; older names put `.ffffffZ` after the seconds.
+SEGMENT_TIME_FORMAT = "%Y%m%dT%H%M%S"
 
 STORAGE_METADATA_KEY = b"ghosalquant_storage"
 STORAGE_METADATA_VALUE = b"segmented_recorder"
@@ -96,7 +98,7 @@ class SegmentedParquetWriter:
             if self.segments_dir.is_dir():
                 self._recover_unsealed_logs()
             if self.path.is_file() and self.path.stat().st_size >= self.rotate_bytes:
-                self._seal_legacy_path()
+                compact_jsonl_segment(self._move_log_into_segments())
             self._active_path = self._next_active_path()
             self._open_active()
         except Exception:
@@ -131,11 +133,7 @@ class SegmentedParquetWriter:
             return None
 
         self._file.close()
-        raw_segment = self._active_path
-        if raw_segment == self.path:
-            self.segments_dir.mkdir(parents=True, exist_ok=True)
-            raw_segment = self.segments_dir / f"segment-{_segment_id()}.jsonl"
-            retry_while_locked(lambda: self.path.replace(raw_segment))
+        raw_segment = self._move_log_into_segments() if self._active_path == self.path else self._active_path
         try:
             return compact_jsonl_segment(raw_segment)
         finally:
@@ -184,11 +182,11 @@ class SegmentedParquetWriter:
         for raw_path in sorted(self.segments_dir.glob("segment-*.jsonl")):
             compact_jsonl_segment(raw_path)
 
-    def _seal_legacy_path(self) -> None:
+    def _move_log_into_segments(self) -> Path:
         self.segments_dir.mkdir(parents=True, exist_ok=True)
-        raw_segment = self.segments_dir / f"segment-{_segment_id()}.jsonl"
+        raw_segment = self.segments_dir / f"segment-{_segment_id(_first_record_time(self.path))}.jsonl"
         retry_while_locked(lambda: self.path.replace(raw_segment))
-        compact_jsonl_segment(raw_segment)
+        return raw_segment
 
     def _acquire_lock(self) -> None:
         lock_path = self.path.with_suffix(".writer.lock")
@@ -242,7 +240,7 @@ def stream_source_files(logical_path: str | Path) -> list[Path]:
     """
     The files backing a stream in time order, sealed segments preferred over their unsealed logs.
 
-    A log beside the segments goes before the first one opened after its first record.
+    A log beside the segments goes before the first one that starts after it.
     """
     logical = Path(logical_path)
     segments: list[Path] = []
@@ -258,9 +256,14 @@ def stream_source_files(logical_path: str | Path) -> list[Path]:
         return segments
 
     started = _first_record_time(logical) if segments else None
-    before = 0 if started is None else sum(
-        1 for path in segments if (opened := _segment_opened_at(path)) is not None and opened <= started
-    )
+    if started is None:
+        return [logical, *segments]
+    before = len(segments)
+    for index, path in enumerate(segments):
+        segment_started = _segment_started_at(path)
+        if segment_started is not None and segment_started > started:
+            before = index
+            break
     return [*segments[:before], logical, *segments[before:]]
 
 
@@ -611,13 +614,15 @@ def _unlock(handle) -> None:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _segment_id() -> str:
-    return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}-{uuid4().hex[:8]}"
+def _segment_id(started: datetime | None = None) -> str:
+    at = (started or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return f"{at.strftime(SEGMENT_TIME_FORMAT)}{at:%f}-{uuid4().hex[:8]}"
 
 
-def _segment_opened_at(path: Path) -> datetime | None:
+def _segment_started_at(path: Path) -> datetime | None:
+    seconds = path.stem.removeprefix("segment-")[: len("YYYYmmddTHHMMSS")]
     try:
-        return datetime.strptime(path.stem[len("segment-"):][:15], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+        return datetime.strptime(seconds, SEGMENT_TIME_FORMAT).replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 

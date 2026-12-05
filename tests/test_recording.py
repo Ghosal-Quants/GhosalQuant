@@ -125,6 +125,24 @@ def test_a_log_beside_segments_is_read_in_time_order(tmp_path):
     assert [row["index"] for row in storage.iter_stream_records(path)] == [1, 2, 3]
 
 
+def test_a_sealed_log_keeps_its_place_among_the_segments(tmp_path):
+    path = tmp_path / "stream.jsonl"
+    segments = storage.segments_dir_for(path)
+    segments.mkdir()
+    later = T0 + timedelta(minutes=5)
+    (segments / f"segment-{later:%Y%m%dT%H%M%S%f}-00000003.jsonl").write_text(
+        json.dumps({"observed_at": later.isoformat(), "index": 3}) + "\n", encoding="utf-8"
+    )
+    path.write_text(
+        json.dumps({"observed_at": (T0 + timedelta(minutes=2)).isoformat(), "index": 2}) + "\n", encoding="utf-8"
+    )
+
+    storage.SegmentedParquetWriter(path, rotate_bytes=1).close()
+
+    assert not path.exists()
+    assert [row["index"] for row in storage.iter_stream_records(path)] == [2, 3]
+
+
 def test_duplicated_records_are_not_counted_twice(tmp_path):
     path = tmp_path / "stream.jsonl"
     with storage.SegmentedParquetWriter(path) as writer:
