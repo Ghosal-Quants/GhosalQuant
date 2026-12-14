@@ -427,3 +427,24 @@ def test_benchmark_trend_vol_target_emits_target_weight_signal():
     assert signal.metadata is not None
     assert signal.metadata["target_weight"] > 0.0
     assert len(warm_signals) >= 5
+
+
+def _slipped_fill_prices(broker: SimBroker) -> list[float]:
+    prices = []
+    for minute in range(20):
+        broker.on_bar(_bar(f"2025-11-15 09:{minute:02d}:00", symbol="TEST", open=100.0, high=101.0, low=99.0,
+                           close=100.0, volume=1000))
+        prices.extend(fill.price for fill in broker.get_fills())
+        broker.submit(_order(f"2025-11-15 09:{minute:02d}:00", symbol="TEST", side=SignalType.BUY, quantity=1.0,
+                             ref_price=100.0))
+    return prices
+
+
+def test_sim_broker_fills_repeat_by_default_and_vary_when_unseeded():
+    default = _slipped_fill_prices(SimBroker())
+
+    assert len(set(default)) > 1
+    assert _slipped_fill_prices(SimBroker()) == default
+    assert _slipped_fill_prices(SimBroker(seed=0)) == default
+    assert _slipped_fill_prices(SimBroker(seed=1)) != default
+    assert _slipped_fill_prices(SimBroker(seed=None)) != _slipped_fill_prices(SimBroker(seed=None))

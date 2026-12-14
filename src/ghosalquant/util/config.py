@@ -182,7 +182,8 @@ class SimBrokerConfig:
     impact_bps_at_full_participation: float = 10.0
     min_latency_ms: int = 0
     max_latency_ms: int = 0
-    seed: int | None = None
+    # None seeds from the OS, so fills differ between runs.
+    seed: int | None = 0
 
 @dataclass(frozen=True, slots=True)
 class IBKRBrokerConfig:
@@ -264,6 +265,7 @@ def _parse_broker_mode(raw: Any, path: str) -> BrokerMode:
 
 def _parse_sim_broker_config(raw: Any) -> SimBrokerConfig:
     sim_raw = _assert_map(raw, "BROKERAGE.sim")
+    seed = sim_raw.get("seed", 0)
     return SimBrokerConfig(
         spread_bps=float(sim_raw.get("spread_bps", 2.0)),
         slippage_mean_bps=float(sim_raw.get("slippage_mean_bps", 0.5)),
@@ -275,7 +277,7 @@ def _parse_sim_broker_config(raw: Any) -> SimBrokerConfig:
         impact_bps_at_full_participation=float(sim_raw.get("impact_bps_at_full_participation", 10.0)),
         min_latency_ms=int(sim_raw.get("min_latency_ms", 0)),
         max_latency_ms=int(sim_raw.get("max_latency_ms", 0)),
-        seed=None if sim_raw.get("seed") is None else int(sim_raw.get("seed")),
+        seed=None if seed is None else int(seed),
     )
 
 

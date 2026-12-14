@@ -34,7 +34,7 @@ class OrderBookSimBroker(SimulatedBroker):
         reject_probability: float = 0.0,
         max_order_age_events: int | None = None,
         max_order_age_seconds: float | None = None,
-        seed: int | None = None,
+        seed: int | None = 0,
     ) -> None:
         super().__init__(
             QueueAwareFill(

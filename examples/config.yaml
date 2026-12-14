@@ -114,6 +114,8 @@ BROKERAGE:
     impact_bps_at_full_participation: 10.0
     min_latency_ms: 0
     max_latency_ms: 0
+    # Seeds slippage, partial fills, rejections and latency; null seeds from the OS, so runs differ.
+    seed: 0
   # To switch to IBKR, change `type` to `ibkr` and use the block below.
   # ibkr:
   #   host: "127.0.0.1"

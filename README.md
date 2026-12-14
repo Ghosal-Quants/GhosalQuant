@@ -157,10 +157,12 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 
 ### Brokers (`ghosalquant.brokerage`)
 - `SimBroker`: fills against bars, with spread, slippage, market impact, a cap on the share of bar volume, partial
-  fills, rejections, latency and per-share commission, with an optional seed.
+  fills, rejections, latency and per-share commission.
 - `OrderBookSimBroker`: fills against L2 books. A taker sweeps displayed depth; a maker queues behind the displayed
   size at its price and fills when prints trade through it. Maker rebate, taker fee, lot size and order time to
   live are all configurable.
+- Both simulated brokers take a `seed` (default `0`), so repeating a run gives the same fills; `seed=None` seeds
+  them from the OS.
 - `IBKRBroker`: paper and live trading through `ib_insync`. Sends market and limit orders for equities and options,
   persists submitted orders across restarts with `state_path`, and returns cash and positions with
   `account_snapshot()`.

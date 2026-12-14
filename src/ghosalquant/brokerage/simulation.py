@@ -29,6 +29,8 @@ class SimulatedBroker(Broker):
     against a bar, a book or a print is entirely the fill model's decision, so swapping
     ``BarParticipationFill`` for ``QueueAwareFill`` changes the market model without changing any
     of the surrounding behaviour.
+
+    All random draws come from ``random.Random(seed)``; ``seed=None`` seeds from the OS.
     """
 
     def __init__(
@@ -44,7 +46,7 @@ class SimulatedBroker(Broker):
         max_order_age_seconds: float | None = None,
         fill_without_market_data: bool = False,
         order_id_prefix: str = "SIM",
-        seed: int | None = None,
+        seed: int | None = 0,
     ) -> None:
         super().__init__()
         if not 0.0 <= reject_probability <= 1.0:

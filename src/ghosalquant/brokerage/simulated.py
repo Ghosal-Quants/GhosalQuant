@@ -29,7 +29,7 @@ class SimBroker(SimulatedBroker):
         max_latency_ms: int = 0,
         max_order_age_events: int | None = None,
         max_order_age_seconds: float | None = None,
-        seed: int | None = None,
+        seed: int | None = 0,
     ) -> None:
         super().__init__(
             BarParticipationFill(

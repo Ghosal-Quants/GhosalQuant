@@ -1,3 +1,4 @@
+import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,6 +21,7 @@ from ghosalquant.util.config import (
     RiskConfig,
     SimBrokerConfig,
 )
+from ghosalquant.brokerage.builder import build_broker
 from ghosalquant.risk.builder import build_risk_manager
 
 def test_load_config():
@@ -505,3 +507,13 @@ def test_risk_cash_buffer_is_read_and_reaches_the_risk_manager():
     assert build_risk_manager(config.risk).cash_buffer == 0.05
     with pytest.raises(ConfigError, match="cash_buffer"):
         RiskConfig(cash_buffer=1.5)
+
+
+def test_the_sim_broker_is_seeded_with_0_unless_the_config_says_otherwise():
+    sim = _SYSTEM_ONLY + "BROKERAGE:\n  type: simulated\n  mode: paper\n  sim:\n"
+
+    assert SimBrokerConfig().seed == 0
+    assert _load(sim + "    spread_bps: 2.0\n").broker.sim.seed == 0
+    assert _load(sim + "    seed: 7\n").broker.sim.seed == 7
+    assert _load(sim + "    seed: null\n").broker.sim.seed is None
+    assert build_broker(BrokerConfig(sim=SimBrokerConfig(seed=7)))._rng.random() == random.Random(7).random()
