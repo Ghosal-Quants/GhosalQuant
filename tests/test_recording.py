@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from ghosalquant.brokerage.order_book_sim import OrderBookSimBroker
-from ghosalquant.core.types import Bar, BookLevel, OrderBook, PublicTrade, Signal, SignalType
+from ghosalquant.core.types import Bar, BookLevel, DataPoint, OrderBook, PublicTrade, Signal, SignalType
 from ghosalquant.data_layer import recording_datasource
 from ghosalquant.data_layer.list_datasource import ListDataSource
 from ghosalquant.data_layer.recording_datasource import RecordedDataSource, RecordingDataSource
@@ -20,6 +20,7 @@ from ghosalquant.portfolio.basic_portfolio import BasicPortfolio
 from ghosalquant.recording import events, intervals, storage
 from ghosalquant.recording.recorder import (
     BarRecorder,
+    DataRecorder,
     MarketEventRecorder,
     OrderBookRecorder,
     PublicTradeRecorder,
@@ -904,3 +905,117 @@ def test_replaying_an_empty_recording_yields_nothing(tmp_path):
 
     with pytest.raises(ValueError):
         RecordedDataSource(tmp_path, kinds=["quotes"])
+
+
+# ----- Data ----- #
+
+def make_point(seconds: float, *, symbol: str = "ACME", dataset: str = "firm_balances", **values) -> DataPoint:
+    return DataPoint(
+        time_stamp=T0 + timedelta(seconds=seconds),
+        symbol=symbol,
+        dataset=dataset,
+        values=values or {"balance": 1250.5, "firm_id": 7},
+    )
+
+
+def data_rows(path: Path) -> list[dict]:
+    return list(storage.iter_stream_records(path))
+
+
+def record_points(directory: Path, points, **options) -> list[dict]:
+    with DataRecorder(directory, dataset="firm_balances", recording_session_id="s1", **options) as recorder:
+        for point in points:
+            recorder.record(point)
+    return data_rows(directory / "firm_balances.jsonl")
+
+
+def test_a_data_point_record_round_trips_with_its_values_nested():
+    point = make_point(0)
+    row = events.data_point_record(point)
+
+    assert row["kind"] == events.DATA_KIND == "data"
+    assert row["observed_at"] == row["time_stamp"]
+    assert row["values"] == {"balance": 1250.5, "firm_id": 7}
+    assert events.record_kind(point) == "data"
+    assert events.market_event_from_record(row) == point
+    assert events.market_event_record(point) == row
+
+
+def test_the_data_recorder_keeps_changes_only_with_exact_observation_times(tmp_path):
+    rows = record_points(tmp_path, [
+        make_point(0, balance=1.0), make_point(7, balance=1.0), make_point(9, balance=1.0), make_point(30, balance=2.0),
+    ])
+
+    assert [row["snapshot_reason"] for row in rows] == ["first_seen", "changed"]
+    previous = rows[1]["previous_snapshot_interval"]
+    assert previous[intervals.INTERVAL_OFFSETS_US_COLUMN] == [0, 7_000_000, 9_000_000]
+    assert intervals.interval_observation_times(rows[0] | previous) == (
+        T0, T0 + timedelta(seconds=7), T0 + timedelta(seconds=9),
+    )
+
+
+def test_a_value_named_like_a_clock_is_state(tmp_path):
+    rows = record_points(tmp_path, [
+        make_point(0, updated_at="2026-03-02T14:30:00+00:00"),
+        make_point(5, updated_at="2026-03-02T14:35:00+00:00"),
+    ])
+
+    assert [row["snapshot_reason"] for row in rows] == ["first_seen", "changed"]
+
+
+def test_an_interval_holds_at_most_max_interval_observations(tmp_path):
+    rows = record_points(tmp_path, [make_point(second, balance=1.0) for second in range(7)], max_interval_observations=3)
+
+    assert [row["snapshot_reason"] for row in rows] == ["first_seen", "interval_full", "interval_full"]
+    assert [row["snapshot_state_changed"] for row in rows] == [True, False, False]
+    assert [row["previous_snapshot_interval"][intervals.INTERVAL_COUNT_COLUMN] for row in rows[1:]] == [3, 3]
+
+
+def test_max_gap_seconds_ends_a_data_interval(tmp_path):
+    rows = record_points(
+        tmp_path, [make_point(0, balance=1.0), make_point(30, balance=1.0), make_point(200, balance=1.0)],
+        max_gap_seconds=60,
+    )
+
+    assert [row["snapshot_reason"] for row in rows] == ["first_seen", "after_gap"]
+
+
+def test_a_reopened_data_recorder_starts_a_session_record_carrying_the_open_interval(tmp_path):
+    record_points(tmp_path, [make_point(0, balance=1.0), make_point(5, balance=1.0)])
+    with DataRecorder(tmp_path, dataset="firm_balances", recording_session_id="s2") as recorder:
+        recorder.record(make_point(10, balance=1.0))
+    rows = data_rows(tmp_path / "firm_balances.jsonl")
+
+    assert [row["snapshot_reason"] for row in rows] == ["first_seen", "session_start"]
+    assert rows[-1]["previous_snapshot_interval"][intervals.INTERVAL_OFFSETS_US_COLUMN] == [0, 5_000_000]
+
+
+def test_the_data_recorder_checks_its_settings_and_points(tmp_path):
+    with pytest.raises(ValueError):
+        DataRecorder(tmp_path, dataset="firm balances")
+    with pytest.raises(ValueError):
+        DataRecorder(tmp_path, dataset="firm_balances", max_interval_observations=0)
+    with DataRecorder(tmp_path, dataset="firm_balances") as recorder:
+        with pytest.raises(ValueError):
+            recorder.record(make_point(0, dataset="item_prices"))
+
+
+def test_the_market_event_recorder_gives_each_dataset_its_own_stream(tmp_path):
+    with MarketEventRecorder(tmp_path) as recorder:
+        recorder.record(make_book(0, 100.0))
+        recorder.record(make_point(0))
+        recorder.record(make_point(0, dataset="item_prices", price=12.5))
+
+        assert set(recorder.recorders) == {"order_book", "data/firm_balances", "data/item_prices"}
+    assert (tmp_path / "data" / "firm_balances.jsonl").is_file()
+    assert (tmp_path / "data" / "item_prices.jsonl").is_file()
+    assert (tmp_path / "order_book_events.jsonl").is_file()
+
+
+def test_a_data_point_recorded_with_another_observed_at_is_refused(tmp_path):
+    point = make_point(0)
+
+    with MarketEventRecorder(tmp_path) as recorder:
+        with pytest.raises(ValueError):
+            recorder.record(point, observed_at=point.time_stamp + timedelta(seconds=1))
+        assert recorder.record(point, observed_at=point.time_stamp)
