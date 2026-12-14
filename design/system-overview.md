@@ -82,6 +82,8 @@ orders, and a broker (simulated or real) handles execution and fills.
           - `on_market_data(bar: Bar) -> Signal | None`: Called by the `ExecutionSystem` for each individual `Bar`
           received from a `DataSource`. Returns a `Signal` or `None`.
           - `on_end() -> None`: Called after all market data has been processed.
+        - May override, each a no-op by default: `on_order_book(book, context)`, `on_public_trade(trade, context)`
+          and `on_data(data, context)` for a `DataPoint` (§2.10, §4).
         - Provides a built-in `calculate_quantity(confidence) -> float | None` helper that returns `max_qty` when
           confidence is at least `confidence_threshold`, else `min_qty` (all three set in the constructor).
     - (Optionally) Backtester (e.g. `ghosalquant.backtester.backtester_base` -> `Backtester` class)
@@ -100,7 +102,8 @@ orders, and a broker (simulated or real) handles execution and fills.
     - Data source (e.g. `ghosalquant.data_layer.yfinance_datasource` -> `YFinanceDataSource`)
       - Inherits from abstract `DataSource` base class (`ghosalquant.data_layer.datasource_base`).
         - Implements:
-          - `async __aiter__() -> AsyncIterable[MarketEvent]`: Yields `Bar`, `OrderBook` and `PublicTrade` events.
+          - `async __aiter__() -> AsyncIterable[SourceEvent]`: Yields `Bar`, `OrderBook`, `PublicTrade` and
+            `DataPoint` events.
     - Execution system (`ghosalquant.execution.execution_system` -> `ExecutionSystem` class)
       - Takes `DataSource`, `Strategy`, and optionally `SignalSink`, `RiskManager`, `Portfolio`, and `Broker`.
       - Validates that a `Portfolio` is always accompanied by a `RiskManager` and a `Broker`.
@@ -133,15 +136,15 @@ orders, and a broker (simulated or real) handles execution and fills.
 The flow of information through the current system is as follows:
 
 ```
-DataSource -> MarketEvent -> ExecutionSystem -> Strategy -> Signal(s)
+DataSource -> SourceEvent -> ExecutionSystem -> Strategy -> Signal(s)
               (Bar |                                           |
                OrderBook |                                     +-> SignalSink chain (optional, e.g. PrintSink, DataFrameSink)
-               PublicTrade)                                    |
-                                                               +-> RiskManager -> Order -> Broker -> Fill -> Portfolio
+               PublicTrade |                                   |
+               DataPoint)                                      +-> RiskManager -> Order -> Broker -> Fill -> Portfolio
 ```
 
-A `DataSource` yields `MarketEvent`s: `Bar`s, `OrderBook`s, and `PublicTrade`s in any mix. For every event the
-`ExecutionSystem`:
+A `DataSource` yields `Bar`s, `OrderBook`s, `PublicTrade`s and `DataPoint`s in any mix. The first three are
+`MarketEvent`s; with data points they make a `SourceEvent`. For every market event the `ExecutionSystem`:
 0. Expires any resting order whose time to live ran out before this event, calling
    `Strategy.on_order_expired(order, broker_order_id, expired_at, context)`. A broker only reaches a symbol when
    that symbol has an event, so without this an order stays visible long after the venue would have cancelled it.
@@ -168,6 +171,16 @@ The `RiskContext` and `StrategyContext` are built lazily and rebuilt after each 
 
 A print can be reported late, its `observed_at` after its `time_stamp`. With `replay_observed_at=True`, which
 `Backtester` sets, the broker sees it at the time it traded, and the marks and the strategy once it was reported.
+
+A `DataPoint` is not market data. It runs the clock steps: late prints due by its time, step 0, `Broker.on_time`,
+step 2, step 5 and held replacements. It skips steps 1, 3 and 4: the broker's market hooks, the price history, the
+marks and the mark policy never see it. Then it is dispatched to `on_data(data, context)`, with the context for
+`data.symbol`, and its signals go through the sinks, the `RiskManager` and the `Broker` as in step 6. When the orders
+it sent changed the accounting, the equity curve takes a point at its time; it never takes one otherwise.
+
+The equity curve never steps back in time: a snapshot is stamped no earlier than the one before it. A time-ordered
+stream never needs this; live sources merged by arrival (§3) can deliver an event stamped before one already
+handled.
 
 ## 2 Core types
 The primary types used throughout the system are defined in `ghosalquant.core.types`. The ones a strategy works
@@ -455,15 +468,48 @@ maker/taker when the broker knows. `ghosalquant.core.metadata_keys` names the re
 reads and writes (`ORDER_SLOT`, `MAX_ORDER_AGE_SECONDS`, `REASON`, ...), and `Signal.with_metadata(**updates)` returns
 a copy with merged metadata.
 
+### 2.10 Alternative Data
+Anything a strategy reads that is not market data — balances, inventories, prices from another venue, a model's
+output — arrives as a `DataPoint`:
+```python
+DataValue = str | int | float | bool | None
+
+@dataclass(frozen=True, slots=True)
+class DataPoint:
+    time_stamp: datetime              # when the values reached the system
+    symbol: str                       # the instrument the values are about
+    dataset: str                      # the feed it came from, e.g. "firm_balances"
+    values: Mapping[str, DataValue]   # read-only
+
+SourceEvent = MarketEvent | DataPoint
+```
+
+A data point has one time: when the values reached the system, never when the request for them was sent. A source
+built from history stamps each point no earlier than the data could have arrived. With every feed stamped on arrival
+by the same clock, a replay orders events as the live system saw them.
+
+`dataset` names the file the dataset is recorded in, so it is kept to letters, digits, `_`, `.` and `-`. Values are
+flat and JSON-safe; a float must be finite. The mapping is read-only, and a point pickles and copies like the other
+events.
+
+A data point never marks the portfolio and never reaches the broker; it only wakes the strategy (§1.1, §4).
+
 ## 3 Data Sources
 Data sources are subclasses of the abstract `DataSource` base class from `ghosalquant.data_layer.datasource_base`.
 The base class requires implementation of:
 ```python
-async def __aiter__(self) -> AsyncIterable[MarketEvent]: ...
+async def __aiter__(self) -> AsyncIterable[SourceEvent]: ...
 ```
 Sources that only know about bars simply yield bars. `merge_datasources(*sources)` (`data_layer.merge`) combines
 several sources into one time-ordered stream, with a stable tiebreak at equal time: public trade, then order book,
-then bar — so a print can fill a resting order before the strategy sees the post-trade book.
+then bar, then data point — so a print can fill a resting order before the strategy sees the post-trade book. Data
+comes last because nothing guarantees which feed reaches a live system first: a strategy handling a book stamped `t`
+has not yet seen a data point stamped `t`.
+
+`merge_datasources` waits for every source's next event, which suits recordings and history. Live sources go through
+`merge_live(*sources, queue_size=1_000)` instead: it yields events in the order they arrive, so a slow poll never
+holds back a book. One source is returned as it is. When a source fails, the merged stream raises its error and
+stops the others.
 
 ### 3.1 Available Data Sources
 | Class | Module | Description |
@@ -471,7 +517,7 @@ then bar — so a print can fill a resting order before the strategy sees the po
 | `YFinanceDataSource` | `data_layer.yfinance_datasource` | Single-symbol historical data via yfinance. Accepts start/end as datetimes or Y/M/D integers. |
 | `YFinanceMultiDataSource` | `data_layer.yfinance_multi_datasource` | Multi-symbol historical data via yfinance. Used by `Backtester.from_config()`. Supports session time filtering and multi-timeframe via `_YFINANCE_TFS` mapping. |
 | `DataFrameDataSource` | `data_layer.dataframe_datasource` | Wraps an existing `pandas.DataFrame` and yields `Bar` objects row by row. Supports custom column names and optional symbol/timestamp columns. |
-| `ListDataSource` | `data_layer.list_datasource` | Wraps a `Sequence[MarketEvent]` (bars, order books, public trades) and yields them in order. Useful for testing. |
+| `ListDataSource` | `data_layer.list_datasource` | Wraps a `Sequence[SourceEvent]` (bars, order books, public trades, data points) and yields them in order. Useful for testing. |
 | `MergedDataSource` | `data_layer.merge` | K-way merge of several sources by `time_stamp`; built with `merge_datasources(...)`. |
 | `ParquetPolygonDataSource` | `data_layer.parquet_polygon_datasource` | Reads Polygon OHLCV data from a local `.parquet` file. Supports date/session filtering and timeframe resampling. Driven by `Config`. |
 | `DoltOptionsDataSource` | `data_layer.dolt_datasource` | Option chains from the free `post-no-preference/options` database on DoltHub (`dolt clone` it, ~8 GB). Real end-of-day bid and ask from 2019 across ~2,300 underlyings, so the spread is measured rather than modelled. The table carries no spot, so the underlier is recovered from the chain by put-call parity — within 0.2% of SPY's close on a checked month. Samples about three sessions a week, not every one. |
@@ -481,8 +527,17 @@ then bar — so a print can fill a resting order before the strategy sees the po
 | `LiveIBKRDataSource` | `data_layer.live_ibkr_datasource` | Streams live IBKR data via `ib_insync` and steps down to delayed data when live market data is unavailable. `events` selects `bars` (throttled ticks -> `Bar`), `order_books` (`reqMktDepth` with `depth` rows -> `OrderBook`, at most every `book_resolution_sec`), and `trades` (tick-by-tick -> `PublicTrade`). Given a `ContractRegistry` it subscribes to registered options as options and emits them under their own symbol rather than their underlier's ticker. |
 | `LivePolygonDataSource` | `data_layer.live_polygon_datasource` | Streams live (or 15-min delayed) data from Polygon's WebSocket API with automatic reconnection. `events` selects `bars` (`A`/`AM`, `1SEC` or `1MIN`), `quotes` (`Q` -> one-level `OrderBook`), and `trades` (`T` -> `PublicTrade`). |
 | `RecordingDataSource` | `data_layer.recording_datasource` | Wraps any source and records every event on its way through, without changing what the strategy sees. |
-| `RecordedDataSource` | `data_layer.recording_datasource` | Replays a recording as a time-ordered `MarketEvent` stream, filtered by kind, symbol, and time window. |
+| `RecordedDataSource` | `data_layer.recording_datasource` | Replays a recording as a time-ordered stream of market events and data points, filtered by kind, dataset, symbol, and time window. |
 | `ShockedDataSource` | `data_layer.shocks` | Wraps any source and moves prices or thins depth, so a session can be replayed through a market that did not happen. |
+| `LiveMergedDataSource` | `data_layer.merge` | Several live sources in arrival order; built with `merge_live(...)`. |
+| `PolledDataSource` | `data_layer.polled_datasource` | Calls `fetch` every `every` (a `timedelta`) and yields a `DataPoint` per symbol it returns, stamped when the call returned. |
+
+`PolledDataSource(dataset, fetch, *, every, clock=...)` turns any function into a feed. `fetch` may be plain or
+`async`; a plain one runs in a worker thread so it never blocks the loop. It returns `{symbol: {name: value}}`, and
+each poll yields one point per symbol, all stamped with `clock()` read after `fetch` returned. A poll that raises,
+returns something other than a mapping or holds a value a `DataPoint` refuses is logged and skipped whole, so a
+strategy never sees half a poll; the feed carries on at the next one. Polls start `every` apart. A poll that
+overruns is followed by the next at once, and the polls it missed are not made up. The feed runs until it is cancelled.
 
 The `datasource_factory.datasource_from_config(cfg)` function creates the appropriate data source from a `Config`
 object: `yfinance` (`YFinanceMultiDataSource`), `polygon` (`ParquetPolygonDataSource`), `live_ibkr` and
@@ -510,6 +565,7 @@ class Strategy(ABC):
     # Optional hooks with no-op defaults
     def on_order_book(self, book: OrderBook, context: StrategyContext) -> SignalResult: ...
     def on_public_trade(self, trade: PublicTrade, context: StrategyContext) -> SignalResult: ...
+    def on_data(self, data: DataPoint, context: StrategyContext) -> SignalResult: ...
     def on_fill(self, fill: Fill) -> None: ...
     def on_order_accepted(self, order: Order, broker_order_id: str | None) -> None: ...
     def on_order_expired(self, order: Order, broker_order_id: str,
@@ -523,6 +579,9 @@ class Strategy(ABC):
 - `on_order_book(book, context)`: Called for each `OrderBook`. May return `None`, one `Signal`, or an iterable of
   signals (`SignalResult`). Default: no-op.
 - `on_public_trade(trade, context)`: Called for each `PublicTrade`. Same contract. Default: no-op.
+- `on_data(data, context)`: Called for each `DataPoint`, with the context for `data.symbol`. Same contract. A data
+  point never marks the portfolio or reaches the broker, so an order it sends fills against the last book or bar the
+  broker saw. Default: no-op.
 - `on_fill(fill)`: Called after the `Portfolio` processed a fill. Default: no-op.
 - `on_order_accepted(order, broker_order_id)`: Called after the `Broker` accepted an order. Default: no-op.
 - `on_order_expired(order, broker_order_id, expired_at, context)`: Called when a resting order passed its time to
@@ -533,7 +592,7 @@ class Strategy(ABC):
 - `calculate_quantity(confidence)`: Built-in helper that returns `max_qty` if confidence >= threshold, else `min_qty`.
   Strategies may override this.
 
-`StrategyContext` (`ghosalquant.execution.context`) is what the two order-book hooks receive alongside the event:
+`StrategyContext` (`ghosalquant.execution.context`) is what the order-book and data hooks receive alongside the event:
 ```python
 @dataclass(frozen=True, slots=True)
 class StrategyContext:
@@ -1097,13 +1156,22 @@ Readers do not need to know which part of a stream is sealed:
 | `OrderBookRecorder` | `order_book_events.jsonl` | Writes a book only when it changes, to `depth` levels when capped, or after a silence longer than `max_gap_seconds`. |
 | `PublicTradeRecorder` | `public_trades.jsonl` | Drops prints already seen, by symbol and id, against a bounded window (`max_tracked_trade_ids`). A print with no id is always recorded. |
 | `BarRecorder` | `bars.jsonl` | Writes bars as they arrive. |
-| `MarketEventRecorder` | all of the above | Routes a mixed stream by type, opening each stream on first use. |
+| `DataRecorder` | `data/<dataset>.jsonl` | Writes a symbol's values only when they change, after a silence longer than `max_gap_seconds`, or when the interval is full. |
+| `MarketEventRecorder` | all of the above | Routes a mixed stream by type, and data points by dataset, opening each stream on first use. |
 
 Each keeps a checkpoint beside its stream. The stream is the write-ahead record, so a process killed between
 appending a record and replacing its checkpoint is repaired on the next open by replaying the stream.
 
 `recording.events` converts events to records and back (`market_event_record`, `market_event_from_record`), so a
-recording is readable without the framework.
+recording is readable without the framework. A data point's record nests its values under `values`, so a value named
+like a clock (`updated_at`) is kept as state. Its `observed_at` is its `time_stamp`;
+recording one as observed at another time raises.
+
+A data interval keeps the exact time of every observation in `INTERVAL_OFFSETS_US_COLUMN`, so a feed that stopped and
+came back unchanged replays with the same gap. An interval holds at most `max_interval_observations` (1,000); the
+next observation starts a new record of the same state with the reason `interval_full`. `MarketEventRecorder` passes
+`data_max_gap_seconds` to its data recorders, apart from the books' `max_gap_seconds`: a feed polled every few
+minutes would otherwise end every interval under a gap set for books.
 
 ### 13.3 State Intervals
 A polled feed repeats the same book many times. Storing every repeat wastes space; storing only the changes loses
@@ -1129,12 +1197,15 @@ replay = RecordedDataSource("recordings/2026-03-02")
 await ExecutionSystem(replay, strategy, portfolio=portfolio, risk_manager=risk, broker=OrderBookSimBroker(...)).run()
 ```
 `RecordingDataSource` yields exactly the events it records, so the live run is unaffected. `RecordedDataSource`
-merges the recorded streams back into one time-ordered stream, narrowed by `kinds`, `symbols`, `start` and `end`.
-Prints replay when they traded, so run it with `replay_observed_at=True` (§1.1).
+merges the recorded streams back into one time-ordered stream, narrowed by `kinds`, `datasets`, `symbols`, `start`
+and `end`. Datasets are kind `"data"`; `recorded_datasets()` lists them. `symbols` narrows every kind, so to replay
+some instruments with all of a dataset, merge two recorded sources. Prints replay when they traded, so run it with
+`replay_observed_at=True` (§1.1).
 
 Books are stored only when they change, but a replay puts the repeats back by default, so a strategy is woken as
 often as it was live. A strategy that pulls its quote after thirty stale seconds needs a tick during those seconds
-to notice. Pass `rehydrate_unchanged=False` for the changes only.
+to notice. Pass `rehydrate_unchanged=False` for the changes only. Data points come back the same way, each at the
+exact time it was observed.
 
 Restoring the repeats stays streaming. Each record becomes a cursor holding one row at a time, ordered in a heap by
 observation time; reading a record at `t` releases everything before `t`, since nothing later can be older than the
@@ -1161,7 +1232,8 @@ gapped = ShockedDataSource(RecordedDataSource("recordings/2026-03-02"), Shock(pr
 
 Run the same strategy over both and compare. Because it is a `DataSource` like any other, everything downstream is
 unchanged: the strategy, broker, portfolio and risk rules see the shocked market as the real one. `shocked(event,
-*shocks)` applies the same transformation to a single event.
+*shocks)` applies the same transformation to a single event. A data point has no price or size, so it passes
+through unchanged.
 
 Books stay well formed — every level moves together, so the ordering holds and the derived fields are recomputed —
 and a shocked book drops its recorder checksum, which described the book that actually traded. A shock that would

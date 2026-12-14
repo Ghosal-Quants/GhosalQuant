@@ -348,6 +348,101 @@ await ExecutionSystem(
 too, so a strategy is woken as often as it was live; pass `rehydrate_unchanged=False` if you only want the changes.
 To read a recording outside the framework, `iter_stream_records(path)` yields every record in order, sealed or not.
 
+## Using Alternative Data
+Anything that is not market data — a firm's balance, an inventory count, a price from another venue — reaches a
+strategy as a `DataPoint`: a time, the symbol it is about, the dataset it came from, and a flat mapping of values.
+The quickest way to get one is to poll a function:
+
+```python
+from datetime import timedelta
+from ghosalquant.data_layer import PolledDataSource
+
+
+def read_balances() -> dict[str, dict[str, float]]:
+    return {"ACME": {"balance": economy.balance("ACME")}}    # {symbol: {name: value}}
+
+
+balances = PolledDataSource("firm_balances", read_balances, every=timedelta(minutes=1))
+```
+
+Each poll yields one point per symbol, stamped when `read_balances` returned. A plain function runs in a worker
+thread, so a slow request never stalls the loop; an `async` one is awaited. A poll that raises or returns something
+unusable is logged and skipped whole, and the feed carries on at the next one.
+
+The `ExecutionSystem` hands each point to `on_data`, with the context for `data.symbol`. It returns signals exactly as
+`on_order_book` does:
+
+```python
+from ghosalquant import DataPoint, OrderBook, OrderBookStrategy, Signal, SignalType
+from ghosalquant.execution.context import StrategyContext
+
+
+class SellOnFallingBalance(OrderBookStrategy):
+    def __init__(self):
+        super().__init__()
+        self.books: dict[str, OrderBook] = {}
+        self.balances: dict[str, float] = {}
+
+    def on_start(self): ...
+    def on_end(self): ...
+
+    def on_order_book(self, book: OrderBook, context: StrategyContext):
+        self.books[book.symbol] = book
+        return None
+
+    def on_data(self, data: DataPoint, context: StrategyContext):
+        previous = self.balances.get(data.symbol)
+        balance = self.balances[data.symbol] = data.values["balance"]
+        book = self.books.get(data.symbol)
+        if previous is None or book is None or book.best_bid is None or context.position_quantity <= 0.0:
+            return None
+        if balance < 0.8 * previous:                              # the firm lost a fifth of its cash
+            return Signal(
+                time_stamp=data.time_stamp, symbol=data.symbol, signal_type=SignalType.SELL,
+                ref_price=book.best_bid.price, quantity=context.position_quantity,
+            )
+        return None
+```
+
+A data point never marks the portfolio and never reaches the broker, so an order sent from `on_data` fills against
+the last book the broker saw.
+
+Feed books and data together with `merge_live`. It yields events in the order they arrive, so a poll that takes a
+second never holds back a book:
+
+```python
+from ghosalquant.data_layer import RecordingDataSource, merge_live
+
+source = RecordingDataSource(merge_live(LiveIBKRDataSource(...), balances), "recordings/2026-03-02")
+await ExecutionSystem(source, SellOnFallingBalance(), portfolio=portfolio, risk_manager=risk, broker=broker).run()
+```
+
+The recording keeps each dataset in its own stream, `data/firm_balances.jsonl`, written only when a symbol's values
+change. The time of every repeat is kept too, so a replay hands the strategy the same points at the same times:
+
+```python
+replay = RecordedDataSource("recordings/2026-03-02")
+only_balances = RecordedDataSource("recordings/2026-03-02", kinds=["data"], datasets=["firm_balances"])
+```
+
+A point's time is when its values reached the system, never when the request for them was sent. When you build
+points from history, stamp each no earlier than you could have read it, or the backtest trades on news before it
+arrived. At equal times `merge_datasources` puts data after prints, books and bars, because nothing guarantees which
+feed reaches a live system first:
+
+```python
+from datetime import timedelta
+from ghosalquant import DataPoint
+from ghosalquant.data_layer import ListDataSource, merge_datasources
+
+points = [
+    DataPoint(time_stamp=published_at + timedelta(seconds=5), symbol="ACME", dataset="firm_balances",
+              values={"balance": balance})
+    for published_at, balance in balance_history
+]
+source = merge_datasources(ListDataSource(books), ListDataSource(points))
+```
+
 ## Quick Reference
 
 | What you want | What to use |
@@ -361,6 +456,10 @@ To read a recording outside the framework, `iter_stream_records(path)` yields ev
 | Cap one symbol's exposure | `MaxSymbolExposure` |
 | Keep cash free for a better order | `CashAllocationRule` |
 | Combine several data streams | `merge_datasources(...)` |
+| Combine live streams as they arrive | `merge_live(...)` |
+| Trade on data that is not market data | `on_data(data, context)` + `DataPoint` |
+| Poll a function as a data feed | `PolledDataSource(dataset, fetch, every=timedelta(...))` |
+| Replay one recorded dataset | `RecordedDataSource(dir, kinds=["data"], datasets=[...])` |
 | Record a live session to disk | `RecordingDataSource(source, dir)` |
 | Replay a recorded session | `RecordedDataSource(dir)` |
 | Backtest with a DataFrame | `DataFrameBacktester` (config optional) |
