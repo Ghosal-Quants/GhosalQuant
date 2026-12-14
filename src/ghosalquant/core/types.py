@@ -204,7 +204,7 @@ DATASET_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 @dataclass(frozen=True, slots=True)
 class DataPoint:
     """
-    Values that are not market data, such as a balance, a statistic or a price from another venue.
+    Values that are not market data, such as a balance or a price from another venue.
 
     ``time_stamp`` is when the values reached the system: when a poll's response came back or a
     message arrived, never when the request was sent. A time the values describe goes in

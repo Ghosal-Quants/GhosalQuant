@@ -349,7 +349,7 @@ too, so a strategy is woken as often as it was live; pass `rehydrate_unchanged=F
 To read a recording outside the framework, `iter_stream_records(path)` yields every record in order, sealed or not.
 
 ## Using Alternative Data
-Anything that is not market data — a firm's balance, an inventory count, a price from another venue — reaches a
+Anything that is not market data, such as a firm's balance or a price from another venue, reaches a
 strategy as a `DataPoint`: a time, the symbol it is about, the dataset it came from, and a flat mapping of values.
 The quickest way to get one is to poll a function:
 

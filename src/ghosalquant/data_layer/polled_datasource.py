@@ -33,10 +33,10 @@ class PolledDataSource(DataSource):
     loop keeps moving.
 
     The first poll starts at once and the next ones every ``every`` from it; a poll that overruns
-    delays the next one rather than bunching them up. Every poll yields, changed or not, as a
-    polled book feed does. A poll that fails, or returns values a ``DataPoint`` refuses, yields
-    nothing and is logged, and the next one runs on schedule: a failing feed never stops the loop,
-    and a strategy tells stale data by how long ago its last point came.
+    delays the next one, and the polls it missed are not made up. Every poll yields, changed or
+    not, as a polled book feed does. A poll that fails, or returns values a ``DataPoint`` refuses,
+    yields nothing and is logged, and the next one runs on schedule: a failing feed never stops
+    the loop, and a strategy tells stale data by how long ago its last point came.
     """
 
     def __init__(

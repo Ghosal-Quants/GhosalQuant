@@ -130,7 +130,7 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 ### Strategies and execution
 - `Strategy` handles bars (`on_market_data`). `OrderBookStrategy` handles order books and prints (`on_order_book`,
   `on_public_trade`), with a `StrategyContext` holding the symbol's position, cash and resting orders. Optional
-  hooks: `on_data` for a `DataPoint`, data that is not market data (a balance, an inventory, a model's output),
+  hooks: `on_data` for a `DataPoint`, data that is not market data (a balance or a model's output),
   and `on_fill`, `on_order_accepted`, `on_order_expired`. A hook returns `None`, one `Signal` or several.
 - A `Signal` becomes a market order, or a limit order when it sets `limit_price`, with `liquidity` declaring maker or
   taker. Metadata keys (`ghosalquant.core.metadata_keys`) carry the target weight, stop loss and take profit, order
