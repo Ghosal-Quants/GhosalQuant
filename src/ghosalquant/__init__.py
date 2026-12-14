@@ -5,6 +5,7 @@ from ghosalquant.core.types import (
     BacktestKPMs,
     Bar,
     BookLevel,
+    DataPoint,
     EquityPoint,
     Fill,
     Liquidity,
@@ -16,7 +17,7 @@ from ghosalquant.core.types import (
     Trade,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "OrderBookStrategy",
@@ -26,6 +27,7 @@ __all__ = [
     "BacktestKPMs",
     "Bar",
     "BookLevel",
+    "DataPoint",
     "EquityPoint",
     "Fill",
     "Liquidity",

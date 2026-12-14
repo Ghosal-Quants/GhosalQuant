@@ -1,8 +1,10 @@
 from dataclasses import dataclass, asdict, field, replace as _dataclass_replace
 from datetime import datetime
 from enum import Enum
-from typing import Any, Union
+from types import MappingProxyType
+from typing import Any, Mapping, Union
 import math
+import re
 
 from . import metadata_keys
 
@@ -189,6 +191,56 @@ class PublicTrade:
 
 
 MarketEvent = Union[Bar, OrderBook, PublicTrade]
+
+
+# ----- Alternative data ----- #
+
+DataValue = Union[str, int, float, bool, None]
+
+# A dataset names files, so it is kept to characters every filesystem takes.
+DATASET_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+@dataclass(frozen=True, slots=True)
+class DataPoint:
+    """
+    Values that are not market data, such as a balance or a price from another venue.
+    ``time_stamp`` is when they reached the system, never when the request was sent.
+    """
+    time_stamp: datetime
+    symbol: str
+    dataset: str
+    values: Mapping[str, DataValue]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.time_stamp, datetime):
+            raise TypeError("DataPoint time_stamp must be a datetime")
+        if not isinstance(self.symbol, str) or not isinstance(self.dataset, str):
+            raise TypeError("DataPoint symbol and dataset must be strings")
+        if not self.symbol:
+            raise ValueError("DataPoint symbol must not be empty")
+        if DATASET_NAME.fullmatch(self.dataset) is None:
+            raise ValueError(f"DataPoint dataset must match {DATASET_NAME.pattern}, got {self.dataset!r}")
+        if not isinstance(self.values, Mapping):
+            raise TypeError("DataPoint values must be a mapping")
+        values = dict(self.values)
+        for key, value in values.items():
+            if not isinstance(key, str):
+                raise TypeError("DataPoint value names must be strings")
+            if not key:
+                raise ValueError("DataPoint value names must not be empty")
+            if value is not None and not isinstance(value, (str, int, float, bool)):
+                raise TypeError(f"DataPoint value {key!r} must be a str, int, float, bool or None")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"DataPoint value {key!r} must be finite")
+        _set_field(self, "values", MappingProxyType(values))
+
+    def __reduce__(self):
+        # A read-only mapping cannot be pickled; the point is rebuilt from a copy of its values.
+        return DataPoint, (self.time_stamp, self.symbol, self.dataset, dict(self.values))
+
+
+SourceEvent = Union[Bar, OrderBook, PublicTrade, DataPoint]
 
 # Fields a book can change without its levels, and so without recomputing what derives from them.
 _BOOK_LABELS = frozenset({"time_stamp", "symbol", "sequence", "checksum"})

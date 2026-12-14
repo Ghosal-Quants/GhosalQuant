@@ -3,7 +3,7 @@ import ghosalquant.core.types as core_types
 from ghosalquant.core import metadata_keys
 
 EXPORTED_TYPES = (
-    "BacktestKPMs", "Bar", "BookLevel", "EquityPoint", "Fill", "Liquidity", "Order", "OrderBook", "PublicTrade",
+    "BacktestKPMs", "Bar", "BookLevel", "DataPoint", "EquityPoint", "Fill", "Liquidity", "Order", "OrderBook", "PublicTrade",
     "Signal", "SignalType", "Trade",
 )
 

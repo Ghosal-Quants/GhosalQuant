@@ -130,13 +130,14 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 ### Strategies and execution
 - `Strategy` handles bars (`on_market_data`). `OrderBookStrategy` handles order books and prints (`on_order_book`,
   `on_public_trade`), with a `StrategyContext` holding the symbol's position, cash and resting orders. Optional
-  hooks: `on_fill`, `on_order_accepted`, `on_order_expired`. A hook returns `None`, one `Signal` or several.
+  hooks: `on_data` for a `DataPoint`, data that is not market data (a balance or a model's output),
+  and `on_fill`, `on_order_accepted`, `on_order_expired`. A hook returns `None`, one `Signal` or several.
 - A `Signal` becomes a market order, or a limit order when it sets `limit_price`, with `liquidity` declaring maker or
   taker. Metadata keys (`ghosalquant.core.metadata_keys`) carry the target weight, stop loss and take profit, order
   time to live, and replacement of resting orders.
 - `ExecutionSystem` runs one event loop for backtests, paper and live trading. For each event it expires resting
   orders past their time to live, updates the broker, marks the portfolio, books fills, then sends the strategy's
-  signals through the risk manager to the broker.
+  signals through the risk manager to the broker. A data point skips the broker's market hooks and the marks.
 - Signal sinks (`PrintSink`, `ListSink`, `DataFrameSink`) receive every signal before the risk manager. An
   `ExecutionSystem` with no risk manager, portfolio or broker only emits signals to them.
 - Benchmarks (`ghosalquant.bench`): `BenchmarkBuyAndHold` and `BenchmarkTrendVolTarget` (EMA trend with volatility
@@ -154,6 +155,8 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
 | `DoltOptionsDataSource`, `CboeEODDataSource`, `NSEDataSource` | End-of-day option chains from DoltHub, Cboe DataShop and NSE bhavcopies |
 | `RecordingDataSource`, `RecordedDataSource` | Record a stream to disk as it is consumed; replay a recording |
 | `MergedDataSource` (`merge_datasources`), `ShockedDataSource` | Merge streams in time order; replay with shifted prices or thinned depth |
+| `LiveMergedDataSource` (`merge_live`) | Merge live streams in the order events arrive |
+| `PolledDataSource` | Data points from any function, polled every few seconds and stamped when it returned |
 
 ### Brokers (`ghosalquant.brokerage`)
 - `SimBroker`: fills against bars, with spread, slippage, market impact, a cap on the share of bar volume, partial
@@ -205,8 +208,9 @@ is required. To have the library load the bars too, set `DATA` (`yfinance`, `pol
   `ghosalquant/blocks/schema.py`.
 
 ### Recording and state
-- `ghosalquant.recording`: one durable stream per event kind. Each stream is a write-ahead log sealed into verified
-  Parquet segments, with books stored only when they change and prints de-duplicated.
+- `ghosalquant.recording`: one durable stream per event kind, and one per dataset. Each stream is a write-ahead log
+  sealed into verified Parquet segments, with books and data stored only when they change and prints de-duplicated.
+  A replay puts every unchanged observation back at the time it was seen.
 - `ghosalquant.state`: atomic JSON writes, `VersionedJsonStateStore`, and the SQLite `EventLog` / `EventStore`
   journal taken by `ExecutionSystem(journal=...)`.
 

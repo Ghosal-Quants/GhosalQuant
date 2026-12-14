@@ -9,10 +9,13 @@ import time
 
 from .events import (
     BAR_KIND,
+    DATA_KIND,
     ORDER_BOOK_KIND,
     PUBLIC_TRADE_KIND,
     RecordFormatError,
     bar_record,
+    event_time_from_record,
+    market_event_record,
     order_book_checksum,
     order_book_record,
     public_trade_record,
@@ -20,24 +23,39 @@ from .events import (
 from .intervals import (
     INTERVAL_COUNT_COLUMN,
     INTERVAL_FIRST_COLUMN,
+    INTERVAL_FIRST_TIME_INDEX_COLUMN,
     INTERVAL_LAST_COLUMN,
     INTERVAL_SECONDS_COLUMN,
+    record_state,
+    state_checksum,
 )
 from .storage import (
     DEFAULT_ROTATE_BYTES,
     DEFAULT_ROTATE_SECONDS,
     SegmentedParquetWriter,
     iter_stream_records,
+    last_stream_record,
     read_checkpoint,
     write_checkpoint,
 )
-from ..core.types import Bar, MarketEvent, OrderBook, PublicTrade
+from ..core.types import DATASET_NAME, Bar, DataPoint, OrderBook, PublicTrade, SourceEvent
 
 DEFAULT_MAX_TRACKED_TRADE_IDS = 200_000
+
+# Where a recording keeps its datasets, one stream each, and under it each dataset's times.
+DATA_DIRECTORY = "data"
+TIMES_DIRECTORY = "times"
 
 
 @dataclass(frozen=True, slots=True)
 class RecordedBook:
+    changed: bool
+    checksum: str
+    event_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedData:
     changed: bool
     checksum: str
     event_index: int | None = None
@@ -415,11 +433,167 @@ class BarRecorder(StreamRecorder):
         return True
 
 
+class DataRecorder(StreamRecorder):
+    """
+    Record one dataset as ``OrderBookRecorder`` records books, each symbol only when its values
+    change. Each time the dataset is observed is kept once, in ``times/<dataset>.jsonl``.
+    """
+
+    checkpoint_version = 1
+
+    def __init__(self, output_dir: str | Path, *, dataset: str, **options: Any) -> None:
+        if not isinstance(dataset, str) or DATASET_NAME.fullmatch(dataset) is None:
+            raise ValueError(f"dataset must match {DATASET_NAME.pattern}, got {dataset!r}")
+        self.dataset = dataset
+        self.stream_name = dataset
+        self.times_path = Path(output_dir) / TIMES_DIRECTORY / f"{dataset}.jsonl"
+        self._checksum_by_symbol: dict[str, str] = {}
+        self._interval_by_symbol: dict[str, dict[str, Any]] = {}
+        self._latest_by_symbol: dict[str, dict[str, Any]] = {}
+        self._seen_in_session: set[str] = set()
+        self._time_index = 0
+        self._time: datetime | None = None
+        self._checkpointed_records = 0
+        super().__init__(output_dir, **options)
+        self._times_writer = SegmentedParquetWriter(
+            self.times_path,
+            fsync=self.fsync,
+            rotate_bytes=options.get("rotate_bytes", DEFAULT_ROTATE_BYTES),
+            rotate_seconds=options.get("rotate_seconds", DEFAULT_ROTATE_SECONDS),
+        )
+
+    def record(self, point: DataPoint, *, observed_at: datetime | None = None) -> RecordedData:
+        if point.dataset != self.dataset:
+            raise ValueError(f"A recorder for {self.dataset!r} cannot record a point of {point.dataset!r}")
+        row = market_event_record(point, observed_at=observed_at)
+        at = point.time_stamp
+        self._observe_time(at, row["observed_at"])
+        checksum = state_checksum(record_state(row))
+        prior = self._checksum_by_symbol.get(point.symbol)
+        interval = self._interval_by_symbol.get(point.symbol)
+        last = None if interval is None else _last_time_index(interval)
+        if last == self._time_index and prior == checksum:
+            return RecordedData(changed=False, checksum=checksum)
+        changed = prior != checksum
+        if prior is None:
+            reason = "after_gap" if point.symbol in self._records_by_symbol else "first_seen"
+        elif changed:
+            reason = "changed"
+        elif point.symbol not in self._seen_in_session:
+            reason = "session_start"
+        elif last != self._time_index - 1 or _as_utc(at) <= _parse_utc(interval.get(INTERVAL_LAST_COLUMN)):
+            reason = "after_gap"
+        else:
+            _extend(interval, at)
+            self.save_state()
+            return RecordedData(changed=False, checksum=checksum)
+
+        row["checksum"] = checksum
+        row["recording_session_id"] = self.recording_session_id
+        row["snapshot_state_changed"] = changed
+        row["snapshot_reason"] = reason
+        row["time_index"] = self._time_index
+        if interval is not None:
+            row["previous_snapshot_interval"] = dict(interval)
+
+        event_index = self._write(row, symbol=point.symbol)
+        self._checksum_by_symbol[point.symbol] = checksum
+        self._seen_in_session.add(point.symbol)
+        self._interval_by_symbol[point.symbol] = _new_interval(
+            point.symbol, event_index, checksum, self.recording_session_id, at
+        ) | {INTERVAL_FIRST_TIME_INDEX_COLUMN: self._time_index}
+        self.save_state()
+        return RecordedData(changed=changed, checksum=checksum, event_index=event_index)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            super().close()
+        finally:
+            self._times_writer.close()
+
+    def _observe_time(self, at: datetime, observed_at: str) -> None:
+        """
+        Start a new entry in the times stream unless ``at`` is the current one. Symbols the last entry
+        missed have ended their intervals: they are written with the new entry and leave the checkpoint.
+        """
+        if self._time is not None:
+            if (at.tzinfo is None) != (self._time.tzinfo is None):
+                raise ValueError(f"{self.dataset!r} cannot mix naive and aware times")
+            if at == self._time:
+                return
+        ended = [
+            symbol for symbol, interval in self._interval_by_symbol.items()
+            if _last_time_index(interval) < self._time_index
+        ]
+        entry: dict[str, Any] = {
+            "time_index": self._time_index + 1,
+            "observed_at": observed_at,
+            "recording_session_id": self.recording_session_id,
+        }
+        if ended:
+            entry["ended"] = [self._interval_by_symbol[symbol] for symbol in ended]
+        self._times_writer.write(entry)
+        for symbol in ended:
+            del self._interval_by_symbol[symbol]
+            self._checksum_by_symbol.pop(symbol, None)
+        self._time_index += 1
+        self._time = at
+
+    def _restore(self, checkpoint: Mapping[str, Any]) -> None:
+        super()._restore(checkpoint)
+        self._checkpointed_records = self._record_count
+        self._checksum_by_symbol = {
+            str(symbol): str(checksum)
+            for symbol, checksum in (checkpoint.get("checksum_by_symbol") or {}).items()
+        }
+        self._interval_by_symbol = {
+            str(symbol): dict(interval)
+            for symbol, interval in (checkpoint.get("interval_by_symbol") or {}).items()
+            if isinstance(interval, Mapping)
+        }
+        self._time_index = int(checkpoint.get("time_index") or 0)
+        newest = last_stream_record(self.times_path)
+        if newest is not None:
+            self._time_index = max(self._time_index, int(newest.get("time_index") or 0))
+            self._time = event_time_from_record(newest)
+
+    def _scan(self, row: Mapping[str, Any]) -> None:
+        if int(row.get("event_index") or 0) > self._checkpointed_records and row.get("symbol"):
+            self._latest_by_symbol[str(row["symbol"])] = dict(row)
+        super()._scan(row)
+
+    def _after_scan(self) -> None:
+        # Records written after the last checkpoint start the intervals the checkpoint never saw.
+        for symbol, row in self._latest_by_symbol.items():
+            checksum = str(row.get("checksum") or "")
+            self._checksum_by_symbol[symbol] = checksum
+            self._interval_by_symbol[symbol] = _new_interval(
+                symbol,
+                int(row.get("event_index") or 0) or None,
+                checksum,
+                row.get("recording_session_id"),
+                _parse_utc(row.get("observed_at")) or datetime.now(timezone.utc),
+            ) | {INTERVAL_FIRST_TIME_INDEX_COLUMN: int(row.get("time_index") or 0)}
+        self._latest_by_symbol.clear()
+
+    def _checkpoint_payload(self) -> dict[str, Any]:
+        return super()._checkpoint_payload() | {
+            "dataset": self.dataset,
+            "time_index": self._time_index,
+            "checksum_by_symbol": self._checksum_by_symbol,
+            "interval_by_symbol": self._interval_by_symbol,
+        }
+
+    def _summary_payload(self) -> dict[str, Any]:
+        return super()._summary_payload() | {"dataset": self.dataset, "times_path": str(self.times_path)}
+
+
 class MarketEventRecorder:
     """
-    Record a mixed market-event stream into one directory, one durable stream per kind.
-
-    Streams open on first use, so a bar-only session leaves no empty book files behind.
+    Record a mixed stream into one directory, one durable stream per kind and one per dataset
+    under ``data/``. Streams open on first use, so a bar-only session leaves no empty files.
     """
 
     def __init__(
@@ -452,7 +626,7 @@ class MarketEventRecorder:
     def record_count(self) -> int:
         return sum(recorder.record_count for recorder in self._recorders.values())
 
-    def record(self, event: MarketEvent, *, observed_at: datetime | None = None) -> bool:
+    def record(self, event: SourceEvent, *, observed_at: datetime | None = None) -> bool:
         if self._closed:
             raise RuntimeError("market event recorder is closed")
         match event:
@@ -462,6 +636,8 @@ class MarketEventRecorder:
                 return self.public_trades.record(event, observed_at=observed_at)
             case Bar():
                 return self.bars.record(event, observed_at=observed_at)
+            case DataPoint():
+                return self.data(event.dataset).record(event, observed_at=observed_at).changed
             case _:
                 raise RecordFormatError(f"Cannot record {type(event).__name__}")
 
@@ -486,6 +662,16 @@ class MarketEventRecorder:
     @property
     def bars(self) -> BarRecorder:
         return self._recorder(BAR_KIND, lambda shared: BarRecorder(self.output_dir, **shared))
+
+    def data(self, dataset: str) -> DataRecorder:
+        return self._recorder(
+            f"{DATA_KIND}/{dataset}",
+            lambda shared: DataRecorder(
+                self.output_dir / DATA_DIRECTORY,
+                dataset=dataset,
+                **shared,
+            ),
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -535,6 +721,19 @@ def _new_interval(
         INTERVAL_COUNT_COLUMN: 1,
         INTERVAL_SECONDS_COLUMN: None,
     }
+
+
+def _last_time_index(interval: Mapping[str, Any]) -> int:
+    first = int(interval.get(INTERVAL_FIRST_TIME_INDEX_COLUMN) or 0)
+    return first + max(1, int(interval.get(INTERVAL_COUNT_COLUMN) or 1)) - 1
+
+
+def _extend(interval: dict[str, Any], observed_at: datetime) -> None:
+    first = _parse_utc(interval.get(INTERVAL_FIRST_COLUMN)) or _as_utc(observed_at)
+    count = max(1, int(interval.get(INTERVAL_COUNT_COLUMN) or 1))
+    interval[INTERVAL_LAST_COLUMN] = _iso(observed_at)
+    interval[INTERVAL_COUNT_COLUMN] = count + 1
+    interval[INTERVAL_SECONDS_COLUMN] = (_as_utc(observed_at) - first).total_seconds() / count
 
 
 def _as_utc(value: datetime) -> datetime:
