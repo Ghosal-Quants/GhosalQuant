@@ -1,6 +1,7 @@
 import asyncio
 import json
 import random
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
@@ -1019,3 +1020,77 @@ def test_a_data_point_recorded_with_another_observed_at_is_refused(tmp_path):
         with pytest.raises(ValueError):
             recorder.record(point, observed_at=point.time_stamp + timedelta(seconds=1))
         assert recorder.record(point, observed_at=point.time_stamp)
+
+
+def record_session(directory: Path, live) -> None:
+    drain(RecordingDataSource(ListDataSource(live), directory, recording_session_id="s1"))
+
+
+def replay(directory: Path, **options) -> list:
+    return drain(RecordedDataSource(directory, **options))
+
+
+def only_points(replayed) -> list[DataPoint]:
+    return [event for event in replayed if isinstance(event, DataPoint)]
+
+
+def test_a_recorded_session_replays_its_data_points_at_the_same_times(tmp_path):
+    live = [
+        make_book(0, 100.0),
+        make_point(0, balance=1.0),
+        make_point(10, balance=1.0),
+        make_book(15, 100.5),
+        make_point(20, balance=1.0),
+        make_point(30, balance=2.0),
+        make_point(7230, balance=2.0),
+        make_point(7240, balance=2.0),
+    ]
+    record_session(tmp_path, live)
+
+    assert only_points(replay(tmp_path)) == only_points(live)
+
+
+def test_every_observation_past_max_interval_observations_replays(tmp_path):
+    record_session(tmp_path, [make_point(second, balance=1.0) for second in range(2_500)])
+
+    assert len(data_rows(tmp_path / "data" / "firm_balances.jsonl")) == 3
+    assert [point.time_stamp for point in replay(tmp_path)] == [T0 + timedelta(seconds=s) for s in range(2_500)]
+
+
+def test_rehydrate_unchanged_false_replays_data_changes_only(tmp_path):
+    record_session(tmp_path, [make_point(0, balance=1.0), make_point(5, balance=1.0), make_point(9, balance=2.0)])
+
+    assert [point.values["balance"] for point in replay(tmp_path, rehydrate_unchanged=False)] == [1.0, 2.0]
+
+
+def test_kinds_datasets_and_symbols_narrow_a_replay(tmp_path):
+    record_session(tmp_path, [
+        make_book(0, 100.0),
+        make_point(1, symbol="ACME"),
+        make_point(2, symbol="BETA"),
+        make_point(3, symbol="ACME", dataset="item_prices", price=12.5),
+    ])
+    source = RecordedDataSource(tmp_path)
+
+    assert source.recorded_datasets() == ("firm_balances", "item_prices")
+    assert source.recorded_symbols("data") == ("ACME", "BETA")
+    assert all(isinstance(event, DataPoint) for event in replay(tmp_path, kinds=["data"]))
+    assert {p.dataset for p in only_points(replay(tmp_path, datasets=["firm_balances"]))} == {"firm_balances"}
+    assert any(isinstance(event, OrderBook) for event in replay(tmp_path, datasets=["firm_balances"]))
+    assert {event.symbol for event in replay(tmp_path, symbols=["ACME"])} == {"ACME"}
+    assert only_points(replay(tmp_path, kinds=["order_book"])) == []
+    with pytest.raises(ValueError):
+        source.stream_path("data")
+
+
+def test_data_replays_naive_and_aware_times_as_recorded(tmp_path):
+    naive = [replace(make_point(second, balance=1.0), time_stamp=(T0 + timedelta(seconds=second)).replace(tzinfo=None))
+             for second in (0, 5)]
+    aware = [make_point(second, balance=1.0) for second in (0, 5)]
+    record_session(tmp_path / "naive", naive)
+    record_session(tmp_path / "aware", aware)
+
+    replayed_naive = replay(tmp_path / "naive")
+    replayed_aware = replay(tmp_path / "aware")
+    assert replayed_naive == naive and all(point.time_stamp.tzinfo is None for point in replayed_naive)
+    assert replayed_aware == aware and all(point.time_stamp.tzinfo is not None for point in replayed_aware)

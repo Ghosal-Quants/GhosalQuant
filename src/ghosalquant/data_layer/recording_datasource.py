@@ -1,14 +1,17 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
-from typing import Any, AsyncIterable, Iterable, Iterator, Mapping
+from typing import Any, AsyncIterable, Callable, Iterable, Iterator, Mapping
 import heapq
 
-from ..core.types import MarketEvent, OrderBook
+from ..core.types import SourceEvent
 from ..recording.events import (
     BAR_KIND,
+    DATA_KIND,
     ORDER_BOOK_KIND,
     PUBLIC_TRADE_KIND,
+    data_point_from_record,
     event_time_from_record,
     market_event_from_record,
     order_book_from_record,
@@ -21,8 +24,14 @@ from ..recording.intervals import (
     INTERVAL_SECONDS_COLUMN,
     iter_rehydrated_records,
 )
-from ..recording.recorder import BarRecorder, MarketEventRecorder, OrderBookRecorder, PublicTradeRecorder
-from ..recording.storage import iter_stream_records, read_checkpoint
+from ..recording.recorder import (
+    DATA_DIRECTORY,
+    BarRecorder,
+    MarketEventRecorder,
+    OrderBookRecorder,
+    PublicTradeRecorder,
+)
+from ..recording.storage import discover_logical_streams, iter_stream_records, read_checkpoint
 from .datasource_base import DataSource
 from .merge import merge_datasources
 
@@ -31,6 +40,8 @@ _STREAM_NAMES = {
     PUBLIC_TRADE_KIND: PublicTradeRecorder.stream_name,
     BAR_KIND: BarRecorder.stream_name,
 }
+
+RECORDED_KINDS = (*_STREAM_NAMES, DATA_KIND)
 
 
 class RecordingDataSource(DataSource):
@@ -45,7 +56,7 @@ class RecordingDataSource(DataSource):
         self._source = source
         self.recorder = MarketEventRecorder(output_dir, **recorder_options)
 
-    async def __aiter__(self) -> AsyncIterable[MarketEvent]:
+    async def __aiter__(self) -> AsyncIterable[SourceEvent]:
         try:
             async for event in self._source:
                 self.recorder.record(event)
@@ -56,13 +67,17 @@ class RecordingDataSource(DataSource):
 
 class RecordedDataSource(DataSource):
     """
-    Replay a recording as a time-ordered market event stream.
+    Replay a recording as a time-ordered stream of market events and data points.
 
-    The recorded streams are merged, narrowed by ``kinds``, ``symbols``, ``start`` and ``end``.
+    The recorded streams are merged, narrowed by ``kinds``, ``datasets``, ``symbols``, ``start`` and
+    ``end``. ``symbols`` narrows every kind; to replay some instruments with all of a dataset, merge
+    two recorded sources.
 
     Books are stored only when they change, but the repeats are replayed by default, so a strategy
     is woken as often as it was live — one reacting to a stale book needs those ticks to notice.
-    Pass ``rehydrate_unchanged=False`` for the changes only.
+    Pass ``rehydrate_unchanged=False`` for the changes only. Data points come back the same way, at
+    the exact times they were observed, so a feed that stopped and came back unchanged replays with
+    the same gap.
 
     A replay drives a strategy the same way the live session did, except that a reconstructed
     observation reports ``sequence`` as ``None``: reusing the last number would break a gap check.
@@ -74,40 +89,53 @@ class RecordedDataSource(DataSource):
         recording_dir: str | Path,
         *,
         kinds: Iterable[str] | None = None,
+        datasets: Iterable[str] | None = None,
         symbols: Iterable[str] | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
         rehydrate_unchanged: bool = True,
     ) -> None:
         self.recording_dir = Path(recording_dir)
-        self.kinds = tuple(kinds) if kinds is not None else tuple(_STREAM_NAMES)
+        self.kinds = tuple(kinds) if kinds is not None else RECORDED_KINDS
+        self.datasets = frozenset(datasets) if datasets is not None else None
         self.symbols = frozenset(symbols) if symbols is not None else None
         self.start = start
         self.end = end
         self.rehydrate_unchanged = rehydrate_unchanged
 
-        unknown = set(self.kinds) - set(_STREAM_NAMES)
+        unknown = set(self.kinds) - set(RECORDED_KINDS)
         if unknown:
             raise ValueError(f"Unknown recorded kinds: {sorted(unknown)}")
 
     def stream_path(self, kind: str) -> Path:
+        if kind == DATA_KIND:
+            raise ValueError("Each dataset is a stream of its own; use dataset_path")
         return self.recording_dir / f"{_STREAM_NAMES[kind]}.jsonl"
+
+    def dataset_path(self, dataset: str) -> Path:
+        return self.recording_dir / DATA_DIRECTORY / f"{dataset}.jsonl"
+
+    def recorded_datasets(self) -> tuple[str, ...]:
+        """The datasets the recording holds, narrowed by ``datasets``."""
+        directory = self.recording_dir / DATA_DIRECTORY
+        if not directory.is_dir():
+            return ()
+        recorded = {path.stem for path in discover_logical_streams(directory) if path.parent == directory}
+        if self.datasets is not None:
+            recorded &= self.datasets
+        return tuple(sorted(recorded))
 
     def recorded_symbols(self, kind: str) -> tuple[str, ...]:
         """The symbols a recorded stream holds, from its checkpoint where one survived."""
-        state = read_checkpoint(self.recording_dir / f"{_STREAM_NAMES[kind]}_state.json")
-        recorded = set(state.get("records_by_symbol") or ())
-        if not recorded:
-            recorded = {
-                str(row.get("symbol"))
-                for row in iter_stream_records(self.stream_path(kind))
-                if row.get("symbol")
-            }
+        if kind == DATA_KIND:
+            recorded = set().union(*(_symbols_in(self.dataset_path(name)) for name in self.recorded_datasets()))
+        else:
+            recorded = _symbols_in(self.stream_path(kind))
         if self.symbols is not None:
             recorded &= set(self.symbols)
         return tuple(sorted(recorded))
 
-    async def __aiter__(self) -> AsyncIterable[MarketEvent]:
+    async def __aiter__(self) -> AsyncIterable[SourceEvent]:
         sources = [source for kind in self.kinds for source in self._sources_for(kind)]
         if not sources:
             return
@@ -115,12 +143,39 @@ class RecordedDataSource(DataSource):
             yield event
 
     def _sources_for(self, kind: str) -> list[DataSource]:
-        path = self.stream_path(kind)
+        if kind == DATA_KIND:
+            return [
+                source
+                for dataset in self.recorded_datasets()
+                for source in self._stream(self.dataset_path(dataset), _DATA_POINTS)
+            ]
+        return self._stream(self.stream_path(kind), _BOOKS if kind == ORDER_BOOK_KIND else None)
+
+    def _stream(self, path: Path, states: "_States | None") -> list[DataSource]:
         if not path.is_file() and not path.with_suffix(".segments").is_dir():
             return []
-        rehydrate = kind == ORDER_BOOK_KIND and self.rehydrate_unchanged
-        intervals = _interval_index(self.recording_dir, path) if rehydrate else None
-        return [_RecordedStream(self, path, symbols=self.symbols, intervals=intervals)]
+        if states is None or not self.rehydrate_unchanged:
+            return [_RecordedStream(self, path, symbols=self.symbols)]
+        intervals = _interval_index(path)
+        return [_RecordedStream(self, path, symbols=self.symbols, intervals=intervals, states=states)]
+
+
+class _States:
+    """How a stream of change-only records becomes events: built once per record, retimed per repeat."""
+
+    __slots__ = ("build", "retime")
+
+    def __init__(
+        self,
+        build: Callable[[Mapping[str, Any]], SourceEvent],
+        retime: Callable[[SourceEvent, datetime], SourceEvent],
+    ) -> None:
+        self.build = build
+        self.retime = retime
+
+
+_BOOKS = _States(order_book_from_record, lambda book, at: book.replace(time_stamp=at, sequence=None))
+_DATA_POINTS = _States(data_point_from_record, lambda point, at: replace(point, time_stamp=at))
 
 
 class _RecordedStream(DataSource):
@@ -131,17 +186,19 @@ class _RecordedStream(DataSource):
         *,
         symbols: frozenset[str] | None,
         intervals: Mapping[int, Mapping[str, Any]] | None = None,
+        states: _States | None = None,
     ) -> None:
         self._owner = owner
         self._path = path
         self._symbols = symbols
         self._intervals = intervals
+        self._states = states
 
-    async def __aiter__(self) -> AsyncIterable[MarketEvent]:
+    async def __aiter__(self) -> AsyncIterable[SourceEvent]:
         if self._intervals is None:
             events = map(market_event_from_record, self._rows_by_event_time())
         else:
-            events = self._rehydrated_books()
+            events = self._rehydrated()
         for event in events:
             if not _within(event.time_stamp, self._owner.start, self._owner.end):
                 continue
@@ -166,50 +223,61 @@ class _RecordedStream(DataSource):
         while held:
             yield heapq.heappop(held)[2]
 
-    def _rehydrated_books(self) -> Iterator[OrderBook]:
+    def _rehydrated(self) -> Iterator[SourceEvent]:
         """
         Expand every record's repeats in one pass, in time order.
 
         One symbol's repeats run past other symbols' records, so expansions have to interleave.
-        Each record becomes a cursor holding one book at a time, ordered in a heap by observation
+        Each record becomes a cursor holding one event at a time, ordered in a heap by observation
         time; reading a record at ``t`` releases everything before ``t``, since nothing later can
-        be older than the record it belongs to. The heap therefore holds one book per symbol in
+        be older than the record it belongs to. The heap therefore holds one event per symbol in
         flight, not the expanded timeline. Ties go to whichever symbol appeared first.
         """
-        heap: list[tuple[datetime, int, int, OrderBook, Iterator[tuple[datetime, OrderBook]]]] = []
+        heap: list[tuple[datetime, int, int, SourceEvent, Iterator[tuple[datetime, SourceEvent]]]] = []
         ranks: dict[str, int] = {}
         sequence = count()
 
-        def advance(cursor: Iterator[tuple[datetime, OrderBook]]) -> None:
+        def advance(cursor: Iterator[tuple[datetime, SourceEvent]]) -> None:
             observation = next(cursor, None)
             if observation is not None:
-                observed_at, book = observation
-                rank = ranks.setdefault(book.symbol, len(ranks))
-                heapq.heappush(heap, (observed_at, rank, next(sequence), book, cursor))
+                observed_at, event = observation
+                rank = ranks.setdefault(event.symbol, len(ranks))
+                heapq.heappush(heap, (observed_at, rank, next(sequence), event, cursor))
 
-        def release(until: datetime | None) -> Iterator[OrderBook]:
+        def release(until: datetime | None) -> Iterator[SourceEvent]:
             while heap and (until is None or heap[0][0] < until):
-                *_, book, cursor = heapq.heappop(heap)
-                yield book
+                *_, event, cursor = heapq.heappop(heap)
+                yield event
                 advance(cursor)
 
         for record in self._rows():
             yield from release(_record_time(record))
             interval = self._intervals.get(int(record.get("event_index") or 0))
             expanded = record if interval is None else dict(record) | dict(interval)
-            advance(_observations(expanded))
+            advance(_observations(expanded, self._states))
         yield from release(None)
 
 
-def _observations(record: Mapping[str, Any]) -> Iterator[tuple[datetime, OrderBook]]:
-    """The record's book at each time it was observed. Its levels never change, so they are built once."""
-    book: OrderBook | None = None
+def _observations(record: Mapping[str, Any], states: _States) -> Iterator[tuple[datetime, SourceEvent]]:
+    """The record's event at each time it was observed. Its state never changes, so it is built once."""
+    event: SourceEvent | None = None
     for row in iter_rehydrated_records([record]):
-        if book is None:
-            book = order_book_from_record(row)
+        if event is None:
+            event = states.build(row)
         else:
-            book = book.replace(time_stamp=event_time_from_record(row), sequence=None)
-        yield _as_utc(row["observed_at"]), book
+            event = states.retime(event, event_time_from_record(row))
+        yield _as_utc(row["observed_at"]), event
+
+
+def _state_path(path: Path) -> Path:
+    return path.with_name(f"{path.stem}_state.json")
+
+
+def _symbols_in(path: Path) -> set[str]:
+    recorded = set(read_checkpoint(_state_path(path)).get("records_by_symbol") or ())
+    if not recorded:
+        recorded = {str(row.get("symbol")) for row in iter_stream_records(path) if row.get("symbol")}
+    return recorded
 
 
 def _longest_delay(rows: Iterable[Mapping[str, Any]]) -> timedelta:
@@ -223,9 +291,9 @@ def _longest_delay(rows: Iterable[Mapping[str, Any]]) -> timedelta:
     return delay
 
 
-def _interval_index(recording_dir: Path, path: Path) -> dict[int, dict[str, Any]]:
+def _interval_index(path: Path) -> dict[int, dict[str, Any]]:
     """
-    How long each recorded book stood, keyed by the record it belongs to.
+    How long each recorded state stood, keyed by the record it belongs to.
 
     A record carries the interval of the one before it, so an interval is only known once that
     symbol's next record arrives — hence this pass before replaying. Each symbol's last interval
@@ -243,7 +311,7 @@ def _interval_index(recording_dir: Path, path: Path) -> dict[int, dict[str, Any]
     for row in iter_stream_records(path):
         remember(row.get("previous_snapshot_interval"))
 
-    state = read_checkpoint(recording_dir / f"{_STREAM_NAMES[ORDER_BOOK_KIND]}_state.json")
+    state = read_checkpoint(_state_path(path))
     for interval in (state.get("interval_by_symbol") or {}).values():
         remember(interval)
     return index
