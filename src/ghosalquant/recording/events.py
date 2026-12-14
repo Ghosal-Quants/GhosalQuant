@@ -3,20 +3,21 @@ from typing import Any, Mapping
 import hashlib
 import json
 
-from ..core.types import Bar, BookLevel, MarketEvent, OrderBook, PublicTrade, SignalType
+from ..core.types import Bar, BookLevel, DataPoint, OrderBook, PublicTrade, SignalType, SourceEvent
 
 BAR_KIND = "bar"
 ORDER_BOOK_KIND = "order_book"
 PUBLIC_TRADE_KIND = "public_trade"
+DATA_KIND = "data"
 
-RECORD_KINDS = (ORDER_BOOK_KIND, PUBLIC_TRADE_KIND, BAR_KIND)
+RECORD_KINDS = (ORDER_BOOK_KIND, PUBLIC_TRADE_KIND, BAR_KIND, DATA_KIND)
 
 
 class RecordFormatError(ValueError):
     ...
 
 
-def record_kind(event: MarketEvent) -> str:
+def record_kind(event: SourceEvent) -> str:
     match event:
         case OrderBook():
             return ORDER_BOOK_KIND
@@ -24,11 +25,13 @@ def record_kind(event: MarketEvent) -> str:
             return PUBLIC_TRADE_KIND
         case Bar():
             return BAR_KIND
+        case DataPoint():
+            return DATA_KIND
         case _:
             raise RecordFormatError(f"Cannot record {type(event).__name__}")
 
 
-def market_event_record(event: MarketEvent, *, observed_at: datetime | None = None, depth: int | None = None) -> dict[str, Any]:
+def market_event_record(event: SourceEvent, *, observed_at: datetime | None = None, depth: int | None = None) -> dict[str, Any]:
     match event:
         case OrderBook():
             return order_book_record(event, observed_at=observed_at, depth=depth)
@@ -36,6 +39,9 @@ def market_event_record(event: MarketEvent, *, observed_at: datetime | None = No
             return public_trade_record(event, observed_at=observed_at)
         case Bar():
             return bar_record(event, observed_at=observed_at)
+        case DataPoint():
+            _check_single_time(event, observed_at)
+            return data_point_record(event)
         case _:
             raise RecordFormatError(f"Cannot record {type(event).__name__}")
 
@@ -48,7 +54,7 @@ def event_time_from_record(row: Mapping[str, Any]) -> datetime:
     raise RecordFormatError("Record has no usable time_stamp or observed_at")
 
 
-def market_event_from_record(row: Mapping[str, Any]) -> MarketEvent:
+def market_event_from_record(row: Mapping[str, Any]) -> SourceEvent:
     kind = str(row.get("kind") or "")
     builder = _BUILDERS.get(kind)
     if builder is None:
@@ -170,6 +176,38 @@ def bar_from_record(row: Mapping[str, Any]) -> Bar:
     )
 
 
+# ----- Data points ----- #
+
+def data_point_record(point: DataPoint) -> dict[str, Any]:
+    """
+    One data point as a self-describing record. A data point has one time, so ``observed_at`` is its
+    ``time_stamp``. The values stay nested, so one named like a clock is still state.
+    """
+    at = _iso(point.time_stamp)
+    return {
+        "kind": DATA_KIND,
+        "observed_at": at,
+        "time_stamp": at,
+        "dataset": point.dataset,
+        "symbol": point.symbol,
+        "values": dict(point.values),
+    }
+
+
+def data_point_from_record(row: Mapping[str, Any]) -> DataPoint:
+    return DataPoint(
+        time_stamp=event_time_from_record(row),
+        symbol=str(row["symbol"]),
+        dataset=str(row["dataset"]),
+        values=dict(row.get("values") or {}),
+    )
+
+
+def _check_single_time(point: DataPoint, observed_at: datetime | None) -> None:
+    if observed_at is not None and observed_at != point.time_stamp:
+        raise ValueError("A data point has one time: it cannot be recorded as observed at another")
+
+
 def _levels(levels: tuple[BookLevel, ...], depth: int | None) -> list[dict[str, float]]:
     selected = levels if depth is None else levels[:depth]
     return [{"price": float(level.price), "quantity": float(level.quantity)} for level in selected]
@@ -212,4 +250,5 @@ _BUILDERS = {
     ORDER_BOOK_KIND: order_book_from_record,
     PUBLIC_TRADE_KIND: public_trade_from_record,
     BAR_KIND: bar_from_record,
+    DATA_KIND: data_point_from_record,
 }
