@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from ghosalquant.brokerage.order_book_sim import OrderBookSimBroker
-from ghosalquant.core.types import Bar, BookLevel, OrderBook, PublicTrade, Signal, SignalType
+from ghosalquant.core.types import Bar, BookLevel, DataPoint, OrderBook, PublicTrade, Signal, SignalType
 from ghosalquant.data_layer.list_datasource import ListDataSource
 from ghosalquant.data_layer.recording_datasource import RecordedDataSource, RecordingDataSource
 from ghosalquant.data_layer.shocks import Shock, ShockedDataSource, shocked
@@ -167,3 +167,11 @@ def test_a_recorded_session_can_be_replayed_through_a_market_that_did_not_happen
     assert as_it_happened.fills == []
     assert gapped.fills
     assert gapped.fills[0].price == pytest.approx(95.019)
+
+
+def test_shocked_returns_a_data_point_unchanged():
+    point = DataPoint(time_stamp=T0, symbol="AAPL", dataset="signals", values={"score": 0.7})
+    shock = Shock(price_fraction=-0.05, depth_fraction=0.5, at=T0, symbols=("AAPL",))
+
+    assert shocked(point, shock) is point
+    assert drain(ShockedDataSource(ListDataSource([point]), shock)) == [point]
