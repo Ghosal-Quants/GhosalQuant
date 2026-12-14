@@ -84,6 +84,8 @@ class RecordedDataSource(DataSource):
     ) -> None:
         self.recording_dir = Path(recording_dir)
         self.kinds = tuple(kinds) if kinds is not None else RECORDED_KINDS
+        if isinstance(datasets, str):
+            raise TypeError("datasets takes a list of dataset names")
         self.datasets = frozenset(datasets) if datasets is not None else None
         self.symbols = frozenset(symbols) if symbols is not None else None
         self.start = start
