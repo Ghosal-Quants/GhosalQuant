@@ -15,6 +15,8 @@ from .types import (
     Bar,
     BookLevel,
     CashFlow,
+    DataPoint,
+    DataValue,
     EquityPoint,
     Fill,
     Liquidity,
@@ -25,6 +27,7 @@ from .types import (
     PublicTrade,
     Signal,
     SignalType,
+    SourceEvent,
     Trade,
 )
 
@@ -49,6 +52,8 @@ __all__ = [
     "Bar",
     "BookLevel",
     "CashFlow",
+    "DataPoint",
+    "DataValue",
     "EquityPoint",
     "Fill",
     "Liquidity",
@@ -59,5 +64,6 @@ __all__ = [
     "PublicTrade",
     "Signal",
     "SignalType",
+    "SourceEvent",
     "Trade",
 ]
