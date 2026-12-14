@@ -18,7 +18,7 @@ class SimBroker(SimulatedBroker):
         self,
         *,
         spread_bps: float = 2.0,
-        slippage_mean_bps: float = 0.0,
+        slippage_mean_bps: float = 0.5,
         slippage_std_bps: float = 1.0,
         commission_per_share: float = 0.0,
         partial_fill_probability: float = 0.0,

@@ -103,7 +103,9 @@ def test_a_taker_sent_on_the_last_event_is_booked():
 
 
 def test_a_bar_fill_is_marked_at_that_bars_close():
-    flat = BarParticipationFill(spread_bps=0.0, slippage_std_bps=0.0, impact_bps_at_full_participation=0.0)
+    flat = BarParticipationFill(
+        spread_bps=0.0, slippage_mean_bps=0.0, slippage_std_bps=0.0, impact_bps_at_full_participation=0.0
+    )
     bars = [Bar(_at(0), "X", 100, 100, 100, 100, 1_000), Bar(_at(60), "X", 100, 110, 100, 110, 1_000)]
 
     _, portfolio, _ = _run(bars, {0: [Signal(_at(0), "X", BUY, 100.0, quantity=10)]}, fill_model=flat)

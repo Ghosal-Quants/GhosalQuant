@@ -265,18 +265,23 @@ def _parse_broker_mode(raw: Any, path: str) -> BrokerMode:
 
 def _parse_sim_broker_config(raw: Any) -> SimBrokerConfig:
     sim_raw = _assert_map(raw, "BROKERAGE.sim")
-    seed = sim_raw.get("seed", 0)
+    defaults = SimBrokerConfig()
+    seed = sim_raw.get("seed", defaults.seed)
     return SimBrokerConfig(
-        spread_bps=float(sim_raw.get("spread_bps", 2.0)),
-        slippage_mean_bps=float(sim_raw.get("slippage_mean_bps", 0.5)),
-        slippage_std_bps=float(sim_raw.get("slippage_std_bps", 1.0)),
-        commission_per_share=float(sim_raw.get("commission_per_share", 0.0)),
-        partial_fill_probability=float(sim_raw.get("partial_fill_probability", 0.0)),
-        reject_probability=float(sim_raw.get("reject_probability", 0.0)),
-        max_fill_pct_of_bar_volume=float(sim_raw.get("max_fill_pct_of_bar_volume", 0.25)),
-        impact_bps_at_full_participation=float(sim_raw.get("impact_bps_at_full_participation", 10.0)),
-        min_latency_ms=int(sim_raw.get("min_latency_ms", 0)),
-        max_latency_ms=int(sim_raw.get("max_latency_ms", 0)),
+        spread_bps=float(sim_raw.get("spread_bps", defaults.spread_bps)),
+        slippage_mean_bps=float(sim_raw.get("slippage_mean_bps", defaults.slippage_mean_bps)),
+        slippage_std_bps=float(sim_raw.get("slippage_std_bps", defaults.slippage_std_bps)),
+        commission_per_share=float(sim_raw.get("commission_per_share", defaults.commission_per_share)),
+        partial_fill_probability=float(sim_raw.get("partial_fill_probability", defaults.partial_fill_probability)),
+        reject_probability=float(sim_raw.get("reject_probability", defaults.reject_probability)),
+        max_fill_pct_of_bar_volume=float(
+            sim_raw.get("max_fill_pct_of_bar_volume", defaults.max_fill_pct_of_bar_volume)
+        ),
+        impact_bps_at_full_participation=float(
+            sim_raw.get("impact_bps_at_full_participation", defaults.impact_bps_at_full_participation)
+        ),
+        min_latency_ms=int(sim_raw.get("min_latency_ms", defaults.min_latency_ms)),
+        max_latency_ms=int(sim_raw.get("max_latency_ms", defaults.max_latency_ms)),
         seed=None if seed is None else int(seed),
     )
 

@@ -877,7 +877,8 @@ An eligible order takes a share of the bar's volume, priced from the bar open pl
 slippage and participation-based impact, clamped to the bar's range; a limit the modelled price
 does not reach rests until a later bar. Configurable: spread, slippage mean/std, commission per
 share, partial fill probability, reject probability, maximum participation per bar volume,
-participation impact, latency range, and `seed` (§9.1).
+participation impact, latency range, and `seed` (§9.1), with the same defaults as
+`SimBrokerConfig`.
 
 Order books and public trades advance the clock but fill nothing. A bar model has no view of
 depth or queue position, so it reports no `Fill.liquidity`. For level-2 data use

@@ -1,3 +1,5 @@
+import dataclasses
+import inspect
 import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +24,8 @@ from ghosalquant.util.config import (
     SimBrokerConfig,
 )
 from ghosalquant.brokerage.builder import build_broker
+from ghosalquant.brokerage.fills import BarParticipationFill
+from ghosalquant.brokerage.simulated import SimBroker
 from ghosalquant.risk.builder import build_risk_manager
 
 def test_load_config():
@@ -517,3 +521,18 @@ def test_the_sim_broker_is_seeded_with_0_unless_the_config_says_otherwise():
     assert _load(sim + "    seed: 7\n").broker.sim.seed == 7
     assert _load(sim + "    seed: null\n").broker.sim.seed is None
     assert build_broker(BrokerConfig(sim=SimBrokerConfig(seed=7)))._rng.random() == random.Random(7).random()
+
+
+def _defaults(callable_) -> dict:
+    return {name: p.default for name, p in inspect.signature(callable_).parameters.items()}
+
+
+def test_a_config_built_broker_and_a_bare_sim_broker_simulate_the_same_market():
+    config = dataclasses.asdict(SimBrokerConfig())
+    broker = _defaults(SimBroker)
+    fill_model = _defaults(BarParticipationFill)
+
+    assert config == {name: broker[name] for name in config}
+    assert all(fill_model[name] == broker[name] for name in fill_model)
+    sim = _SYSTEM_ONLY + "BROKERAGE:\n  type: simulated\n  mode: paper\n  sim: {}\n"
+    assert _load(sim).broker.sim == SimBrokerConfig()
