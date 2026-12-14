@@ -13,6 +13,7 @@ from ..core.contracts import ContractRegistry, settlement_fills
 from ..core.types import (
     Bar,
     CashFlow,
+    DataPoint,
     Fill,
     MarketEvent,
     OpenOrderView,
@@ -187,6 +188,10 @@ class ExecutionSystem:
                 await self._process_late_prints(raw.time_stamp)
                 await self._expire_due(raw.time_stamp)
 
+                if isinstance(raw, DataPoint):
+                    await self._process_data(raw)
+                    continue
+
                 event: MarketEvent = raw
                 if self.broker:
                     event = self.broker.on_market_event(raw)
@@ -224,6 +229,34 @@ class ExecutionSystem:
         contexts = _LazyContexts(self, raw.symbol)
         for signal in self._signals_for(event, contexts):
             await self._emit(signal, contexts, raw)
+
+    async def _process_data(self, point: DataPoint) -> None:
+        """
+        Advance the clock to ``point`` and let the strategy act on it.
+
+        A data point is not market data: the broker, the marks, the mark policy and the price
+        history never see it. Its orders are booked as a book's are, and the equity curve takes a
+        point at its time only when they changed the accounting.
+        """
+        at = point.time_stamp
+        version = self._accounting_version()
+        if self.broker:
+            self.broker.on_time(at)
+            await self._collect()
+        await self._settle_expiries(at)
+        await self._send_replacements(None, at)
+
+        contexts = _LazyContexts(self, point.symbol)
+        hook = getattr(self.strategy, "on_data", None)
+        for signal in as_signal_list(hook(point, contexts.strategy) if callable(hook) else None):
+            await self._emit(signal, contexts)
+
+        if self.portfolio is not None and self._accounting_version() != version:
+            prices = self.portfolio.last_prices
+            if all(symbol in prices for symbol in self.portfolio.open_qty_by_symbol):
+                at = self._snapshot_time(at)
+                self.portfolio.snapshot_equity(time_stamp=at, prices=prices)
+                self._note_snapshot(at)
 
     def _held_until_observed(self, event: MarketEvent) -> bool:
         if not self.replay_observed_at or not isinstance(event, PublicTrade):
@@ -402,7 +435,7 @@ class ExecutionSystem:
             if not replacement.orders:
                 del self._replacements[held_scope]
 
-    async def _send_replacements(self, event: MarketEvent, now: datetime) -> None:
+    async def _send_replacements(self, event: MarketEvent | None, now: datetime) -> None:
         for scope, replacement in list(self._replacements.items()):
             # Sending an earlier one can book a fill that drops this one.
             if self._replacements.get(scope) is not replacement:
@@ -493,6 +526,12 @@ class ExecutionSystem:
         """Mark from the raw event, never from the broker's adjusted view."""
         portfolio = self.portfolio
         if isinstance(raw, Bar):
+            if self._last_snapshot_at is not None and raw.time_stamp < self._last_snapshot_at:
+                portfolio.mark(raw.symbol, raw.close, raw.time_stamp)
+                at = self._snapshot_time(raw.time_stamp)
+                portfolio.snapshot_equity(time_stamp=at, prices=portfolio.last_prices)
+                self._note_snapshot(at)
+                return
             portfolio.update_equity(raw)
             self._note_snapshot(raw.time_stamp)
             return
@@ -521,8 +560,9 @@ class ExecutionSystem:
         prices = self.portfolio.last_prices
         if any(symbol not in prices for symbol in self.portfolio.open_qty_by_symbol):
             return
-        self.portfolio.snapshot_equity(time_stamp=self._last_event_time, prices=prices)
-        self._note_snapshot(self._last_event_time)
+        at = self._snapshot_time(self._last_event_time)
+        self.portfolio.snapshot_equity(time_stamp=at, prices=prices)
+        self._note_snapshot(at)
 
     def _maybe_snapshot(self, time_stamp: datetime) -> None:
         version = self._accounting_version()
@@ -533,8 +573,19 @@ class ExecutionSystem:
         )
         if not due:
             return
+        time_stamp = self._snapshot_time(time_stamp)
         self.portfolio.snapshot_equity(time_stamp=time_stamp, prices=self.portfolio.last_prices)
         self._note_snapshot(time_stamp)
+
+    def _snapshot_time(self, time_stamp: datetime) -> datetime:
+        """
+        ``time_stamp``, or the last snapshot's time when that is later.
+
+        Live sources merged by arrival can deliver an event stamped before one already handled;
+        the equity curve never steps back for it. A time-ordered stream never needs this.
+        """
+        last = self._last_snapshot_at
+        return time_stamp if last is None or time_stamp >= last else last
 
     def _note_snapshot(self, time_stamp: datetime) -> None:
         self._last_snapshot_at = time_stamp
