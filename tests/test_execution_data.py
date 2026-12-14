@@ -12,10 +12,12 @@ from ghosalquant.core.types import (
     Liquidity,
     Order,
     OrderBook,
+    PublicTrade,
     Signal,
     SignalType,
 )
 from ghosalquant.data_layer.list_datasource import ListDataSource
+from ghosalquant.data_layer.merge import merge_datasources
 from ghosalquant.execution.context import StrategyContext
 from ghosalquant.execution.execution_system import ExecutionSystem
 from ghosalquant.execution.strategy_base import OrderBookStrategy
@@ -268,3 +270,54 @@ def test_a_fill_from_data_on_a_symbol_with_no_mark_takes_no_snapshot():
     assert [point.time_stamp for point in portfolio.equity_curve] == [_at(5)]
     assert portfolio.open_qty_by_symbol["TEST"] == 5.0
     assert "TEST" not in portfolio.last_prices
+
+
+def _trade(seconds: float, price: float = 100.01, symbol: str = "TEST") -> PublicTrade:
+    return PublicTrade(time_stamp=_at(seconds), symbol=symbol, price=price, quantity=1.0)
+
+
+def _collect(source) -> list:
+    async def collect():
+        return [event async for event in source]
+
+    return asyncio.run(collect())
+
+
+class SeenAtBook(OrderBookStrategy):
+    """Records, for each book, the data points it had been given by then."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.points: list[DataPoint] = []
+        self.seen_at_book: dict[datetime, list[DataPoint]] = {}
+
+    def on_start(self) -> None: ...
+
+    def on_end(self) -> None: ...
+
+    def on_order_book(self, book: OrderBook, context: StrategyContext):
+        self.seen_at_book[book.time_stamp] = list(self.points)
+        return None
+
+    def on_data(self, data: DataPoint, context: StrategyContext):
+        self.points.append(data)
+        return None
+
+
+def test_merge_puts_a_data_point_after_every_market_event_at_the_same_time():
+    merged = _collect(merge_datasources(
+        ListDataSource([_data(5)]), ListDataSource([_trade(5), _book(5), _bar(5, 100.01)]),
+    ))
+
+    assert [type(event) for event in merged] == [PublicTrade, OrderBook, Bar, DataPoint]
+
+
+def test_a_strategy_handling_a_book_has_not_seen_data_stamped_at_its_time():
+    strategy = SeenAtBook()
+    _run(ExecutionSystem(
+        data_src=merge_datasources(ListDataSource([_data(5, "TEST")]), ListDataSource([_book(5)])),
+        strategy=strategy,
+    ))
+
+    assert strategy.seen_at_book == {_at(5): []}
+    assert len(strategy.points) == 1
