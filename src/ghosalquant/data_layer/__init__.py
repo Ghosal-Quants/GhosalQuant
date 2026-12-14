@@ -3,7 +3,7 @@ from .dataframe_datasource import DataFrameDataSource
 from .list_datasource import ListDataSource
 from .live_ibkr_datasource import LiveIBKRDataSource
 from .live_polygon_datasource import LivePolygonDataSource
-from .merge import MergedDataSource, merge_datasources
+from .merge import LiveMergedDataSource, MergedDataSource, merge_datasources, merge_live
 from .parquet_polygon_datasource import ParquetPolygonDataSource
 from .recording_datasource import RecordedDataSource, RecordingDataSource
 from .shocks import Shock, ShockedDataSource, shocked
@@ -16,8 +16,10 @@ __all__ = [
     "ListDataSource",
     "LiveIBKRDataSource",
     "LivePolygonDataSource",
+    "LiveMergedDataSource",
     "MergedDataSource",
     "merge_datasources",
+    "merge_live",
     "ParquetPolygonDataSource",
     "RecordedDataSource",
     "RecordingDataSource",
