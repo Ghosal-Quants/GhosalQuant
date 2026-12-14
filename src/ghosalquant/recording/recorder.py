@@ -433,13 +433,8 @@ class BarRecorder(StreamRecorder):
 
 class DataRecorder(StreamRecorder):
     """
-    Record one dataset's points, each symbol only when its values change.
-
-    Kept as ``OrderBookRecorder`` keeps books: the repeats after a record extend its observation
-    interval, which the next record carries forward, and a silence longer than ``max_gap_seconds``
-    ends it. A data interval also keeps the exact time of every observation, so a feed that stopped
-    and came back unchanged replays with the same gap. An interval holds at most
-    ``max_interval_observations``; the next observation starts a new record of the same state.
+    Record one dataset as ``OrderBookRecorder`` records books, each symbol only when its values
+    change. Intervals keep every observation's exact time, up to ``max_interval_observations``.
     """
 
     checkpoint_version = 1
@@ -592,13 +587,8 @@ class DataRecorder(StreamRecorder):
 
 class MarketEventRecorder:
     """
-    Record a mixed market-event stream into one directory, one durable stream per kind.
-
-    Data points go to one stream per dataset under ``data/``. Their intervals end after
-    ``data_max_gap_seconds``, apart from the books' ``max_gap_seconds``: a feed polled every few
-    minutes would otherwise end every interval under a gap set for books.
-
-    Streams open on first use, so a bar-only session leaves no empty book files behind.
+    Record a mixed stream into one directory, one durable stream per kind and one per dataset
+    under ``data/``. Streams open on first use, so a bar-only session leaves no empty files.
     """
 
     def __init__(

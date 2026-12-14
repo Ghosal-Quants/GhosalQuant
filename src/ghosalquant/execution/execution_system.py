@@ -232,11 +232,8 @@ class ExecutionSystem:
 
     async def _process_data(self, point: DataPoint) -> None:
         """
-        Advance the clock to ``point`` and let the strategy act on it.
-
-        A data point is not market data: the broker, the marks, the mark policy and the price
-        history never see it. Its orders are booked as a book's are, and the equity curve takes a
-        point at its time only when they changed the accounting.
+        Advance the clock to ``point`` and hand it to ``on_data``. The marks and the broker's
+        market hooks never see it.
         """
         at = point.time_stamp
         version = self._accounting_version()
@@ -578,12 +575,7 @@ class ExecutionSystem:
         self._note_snapshot(time_stamp)
 
     def _snapshot_time(self, time_stamp: datetime) -> datetime:
-        """
-        ``time_stamp``, or the last snapshot's time when that is later.
-
-        Live sources merged by arrival can deliver an event stamped before one already handled;
-        the equity curve never steps back for it. A time-ordered stream never needs this.
-        """
+        """``time_stamp``, or the last snapshot's time if later, so the equity curve never steps back."""
         last = self._last_snapshot_at
         return time_stamp if last is None or time_stamp >= last else last
 

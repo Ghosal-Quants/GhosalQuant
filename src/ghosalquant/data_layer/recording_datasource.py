@@ -67,21 +67,8 @@ class RecordingDataSource(DataSource):
 
 class RecordedDataSource(DataSource):
     """
-    Replay a recording as a time-ordered stream of market events and data points.
-
-    The recorded streams are merged, narrowed by ``kinds``, ``datasets``, ``symbols``, ``start`` and
-    ``end``. ``symbols`` narrows every kind; to replay some instruments with all of a dataset, merge
-    two recorded sources.
-
-    Books are stored only when they change, but the repeats are replayed by default, so a strategy
-    is woken as often as it was live — one reacting to a stale book needs those ticks to notice.
-    Pass ``rehydrate_unchanged=False`` for the changes only. Data points come back the same way, at
-    the exact times they were observed, so a feed that stopped and came back unchanged replays with
-    the same gap.
-
-    A replay drives a strategy the same way the live session did, except that a reconstructed
-    observation reports ``sequence`` as ``None``: reusing the last number would break a gap check.
-    Prints replay when they traded, so run it with ``ExecutionSystem(replay_observed_at=True)``.
+    Replay a recording as one time-ordered stream, with the unchanged repeats put back at the times
+    they were seen. Prints replay when they traded, so run it with ``replay_observed_at=True``.
     """
 
     def __init__(
@@ -225,13 +212,8 @@ class _RecordedStream(DataSource):
 
     def _rehydrated(self) -> Iterator[SourceEvent]:
         """
-        Expand every record's repeats in one pass, in time order.
-
-        One symbol's repeats run past other symbols' records, so expansions have to interleave.
-        Each record becomes a cursor holding one event at a time, ordered in a heap by observation
-        time; reading a record at ``t`` releases everything before ``t``, since nothing later can
-        be older than the record it belongs to. The heap therefore holds one event per symbol in
-        flight, not the expanded timeline. Ties go to whichever symbol appeared first.
+        Expand every record's repeats in time order, in one pass. A heap holds one pending event per
+        symbol, and reading a record at ``t`` releases everything before ``t``.
         """
         heap: list[tuple[datetime, int, int, SourceEvent, Iterator[tuple[datetime, SourceEvent]]]] = []
         ranks: dict[str, int] = {}
@@ -293,11 +275,8 @@ def _longest_delay(rows: Iterable[Mapping[str, Any]]) -> timedelta:
 
 def _interval_index(path: Path) -> dict[int, dict[str, Any]]:
     """
-    How long each recorded state stood, keyed by the record it belongs to.
-
-    A record carries the interval of the one before it, so an interval is only known once that
-    symbol's next record arrives — hence this pass before replaying. Each symbol's last interval
-    is still open and comes from the checkpoint. Only intervals that repeat are kept.
+    How long each recorded state stood, keyed by its record. A record carries the interval before
+    it, and each symbol's last interval, still open, comes from the checkpoint.
     """
     index: dict[int, dict[str, Any]] = {}
 
