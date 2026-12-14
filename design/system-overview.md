@@ -178,9 +178,11 @@ marks and the mark policy never see it. Then it is dispatched to `on_data(data, 
 `data.symbol`, and its signals go through the sinks, the `RiskManager` and the `Broker` as in step 6. When the orders
 it sent changed the accounting, the equity curve takes a point at its time; it never takes one otherwise.
 
-The equity curve never steps back in time: a snapshot is stamped no earlier than the one before it. A time-ordered
-stream never needs this; live sources merged by arrival (§3) can deliver an event stamped before one already
-handled.
+Live sources merged by arrival (§3) can deliver a point stamped before an event already handled. The clock never
+turns back, so such a point is handled at the latest time the broker has seen, and a symbol its orders filled is
+marked again from its last market event, as after a book's orders. Once a run has seen a data point, the equity
+curve never steps back in time either: a snapshot is stamped no earlier than the one before it. A run with no data
+keeps its curve exactly as before.
 
 ## 2 Core types
 The primary types used throughout the system are defined in `ghosalquant.core.types`. The ones a strategy works

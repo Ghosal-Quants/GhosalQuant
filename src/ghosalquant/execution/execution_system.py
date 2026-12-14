@@ -167,6 +167,11 @@ class ExecutionSystem:
         self._last_snapshot_at: datetime | None = None
         self._last_snapshot_version: int | None = None
         self._last_event_time: datetime | None = None
+        # The latest time the broker has been given, and each symbol's last market event.
+        self._broker_time: datetime | None = None
+        self._last_raw: dict[str, MarketEvent] = {}
+        self._filled_symbols: set[str] | None = None
+        self._seen_data = False
         self._replacements: dict[_ReplacementScope, _Replacement] = {}
         self._late_prints: list[tuple[datetime, int, PublicTrade]] = []
         self._late_print_seq = itertools.count()
@@ -193,6 +198,8 @@ class ExecutionSystem:
                     continue
 
                 event: MarketEvent = raw
+                if self._broker_time is None or raw.time_stamp > self._broker_time:
+                    self._broker_time = raw.time_stamp
                 if self.broker:
                     event = self.broker.on_market_event(raw)
                 await self._collect()
@@ -214,6 +221,7 @@ class ExecutionSystem:
     async def _process(self, raw: MarketEvent, event: MarketEvent, at: datetime) -> None:
         """Mark from ``raw`` and let the strategy act on ``event``, the broker's view of it."""
         self._last_event_time = at
+        self._last_raw[raw.symbol] = raw
         # price_history stays a bar series; the risk rules read it as one.
         if isinstance(raw, Bar):
             self._record_price(raw)
@@ -236,19 +244,29 @@ class ExecutionSystem:
         market hooks never see it.
         """
         at = point.time_stamp
+        if self._broker_time is not None and self._broker_time > at:
+            at = self._broker_time
+        self._broker_time = at
+        self._seen_data = True
         version = self._accounting_version()
-        if self.broker:
-            self.broker.on_time(at)
-            await self._collect()
-        await self._settle_expiries(at)
-        await self._send_replacements(None, at)
+        self._filled_symbols = filled = set()
+        try:
+            if self.broker:
+                self.broker.on_time(at)
+                await self._collect()
+            await self._settle_expiries(at)
+            await self._send_replacements(None, at)
 
-        contexts = _LazyContexts(self, point.symbol)
-        hook = getattr(self.strategy, "on_data", None)
-        for signal in as_signal_list(hook(point, contexts.strategy) if callable(hook) else None):
-            await self._emit(signal, contexts)
+            contexts = _LazyContexts(self, point.symbol)
+            hook = getattr(self.strategy, "on_data", None)
+            for signal in as_signal_list(hook(point, contexts.strategy) if callable(hook) else None):
+                await self._emit(signal, contexts)
+        finally:
+            self._filled_symbols = None
 
         if self.portfolio is not None and self._accounting_version() != version:
+            for symbol in sorted(filled):
+                self._remark(symbol, at)
             prices = self.portfolio.last_prices
             if all(symbol in prices for symbol in self.portfolio.open_qty_by_symbol):
                 at = self._snapshot_time(at)
@@ -293,6 +311,8 @@ class ExecutionSystem:
         """
         if not fills:
             return
+        if self._filled_symbols is not None:
+            self._filled_symbols.update(fill.symbol for fill in fills)
         for fill in fills:
             if not self._journalled("fill", _fill_payload(fill), fill.time_stamp):
                 continue
@@ -523,7 +543,8 @@ class ExecutionSystem:
         """Mark from the raw event, never from the broker's adjusted view."""
         portfolio = self.portfolio
         if isinstance(raw, Bar):
-            if self._last_snapshot_at is not None and raw.time_stamp < self._last_snapshot_at:
+            late = self._last_snapshot_at is not None and raw.time_stamp < self._last_snapshot_at
+            if self._seen_data and late:
                 portfolio.mark(raw.symbol, raw.close, raw.time_stamp)
                 at = self._snapshot_time(raw.time_stamp)
                 portfolio.snapshot_equity(time_stamp=at, prices=portfolio.last_prices)
@@ -543,6 +564,23 @@ class ExecutionSystem:
 
         portfolio.mark(raw.symbol, price, at)
         self._maybe_snapshot(at)
+
+    def _remark(self, symbol: str, at: datetime) -> None:
+        """Mark ``symbol`` from its last market event, as a book's path does after its orders fill."""
+        raw = self._last_raw.get(symbol)
+        if raw is None:
+            return
+        portfolio = self.portfolio
+        if isinstance(raw, Bar):
+            price = raw.close
+        else:
+            price = self.mark_policy.price(
+                raw, at,
+                previous_mark=portfolio.last_prices.get(symbol),
+                position_quantity=portfolio.open_qty_by_symbol.get(symbol, 0.0),
+            )
+        if price is not None:
+            portfolio.mark(symbol, price, at)
 
     def _flush_equity(self) -> None:
         """
@@ -575,9 +613,9 @@ class ExecutionSystem:
         self._note_snapshot(time_stamp)
 
     def _snapshot_time(self, time_stamp: datetime) -> datetime:
-        """``time_stamp``, or the last snapshot's time if later, so the equity curve never steps back."""
+        """``time_stamp``, or once the run has seen data, the last snapshot's time if that is later."""
         last = self._last_snapshot_at
-        return time_stamp if last is None or time_stamp >= last else last
+        return time_stamp if not self._seen_data or last is None or time_stamp >= last else last
 
     def _note_snapshot(self, time_stamp: datetime) -> None:
         self._last_snapshot_at = time_stamp

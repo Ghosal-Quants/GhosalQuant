@@ -261,6 +261,51 @@ def test_the_equity_curve_never_steps_back_in_time(late):
     assert times[-1] == _at(7)
 
 
+def test_a_late_data_point_that_trades_never_turns_the_clock_back():
+    strategy = DataStrategy(buy_on_data=5.0)
+    portfolio = BasicPortfolio(init_capital=100_000.0)
+    _run(_system([_book(0), _book(7), _data(6, "TEST")], strategy, portfolio=portfolio))
+
+    times = [point.time_stamp for point in portfolio.equity_curve]
+    assert [fill.time_stamp for fill in strategy.fills] == [_at(7)]
+    assert times == sorted(times)
+
+
+class BuyOnSecondBook(OrderBookStrategy):
+    def on_start(self) -> None: ...
+
+    def on_end(self) -> None: ...
+
+    def on_order_book(self, book: OrderBook, context: StrategyContext):
+        if book.time_stamp != _at(1):
+            return None
+        return Signal(
+            time_stamp=book.time_stamp, symbol=book.symbol, signal_type=SignalType.BUY,
+            ref_price=book.best_ask.price, quantity=10.0, limit_price=book.best_ask.price,
+            liquidity=Liquidity.TAKER,
+        )
+
+
+def test_an_order_from_data_is_marked_as_one_from_a_book_is():
+    wide = dict(bids=((100.0, 50.0),), asks=((101.0, 50.0),))
+    from_data = BasicPortfolio(init_capital=100_000.0)
+    from_book = BasicPortfolio(init_capital=100_000.0)
+    _run(_system([_book(0, **wide), _book(1, **wide), _data(1, "TEST")], DataStrategy(buy_on_data=10.0),
+                 portfolio=from_data))
+    _run(_system([_book(0, **wide), _book(1, **wide)], BuyOnSecondBook(), portfolio=from_book))
+
+    assert from_data.last_prices == from_book.last_prices == {"TEST": 100.5}
+    assert from_data.equity_curve[-1].equity == from_book.equity_curve[-1].equity
+
+
+def test_a_run_without_data_keeps_an_out_of_order_equity_curve_as_it_was():
+    bars = [_bar(day, 100.0 + day, symbol) for symbol in ("AAA", "BBB") for day in (2, 3, 4)]
+    portfolio = BasicPortfolio(init_capital=100_000.0)
+    _run(_system(bars, DataStrategy(), portfolio=portfolio))
+
+    assert [point.time_stamp for point in portfolio.equity_curve] == [bar.time_stamp for bar in bars]
+
+
 def test_a_fill_from_data_on_a_symbol_with_no_mark_takes_no_snapshot():
     strategy = DataStrategy(buy_on_data=5.0)
     portfolio = MarkOnlyPortfolio(init_capital=100_000.0)
