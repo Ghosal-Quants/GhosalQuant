@@ -1094,3 +1094,8 @@ def test_data_replays_naive_and_aware_times_as_recorded(tmp_path):
     replayed_aware = replay(tmp_path / "aware")
     assert replayed_naive == naive and all(point.time_stamp.tzinfo is None for point in replayed_naive)
     assert replayed_aware == aware and all(point.time_stamp.tzinfo is not None for point in replayed_aware)
+
+
+def test_a_dataset_name_given_as_a_bare_string_is_refused(tmp_path):
+    with pytest.raises(TypeError):
+        RecordedDataSource(tmp_path, datasets="firm_balances")
