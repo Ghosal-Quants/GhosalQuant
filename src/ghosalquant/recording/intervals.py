@@ -9,6 +9,8 @@ INTERVAL_LAST_COLUMN = "state_interval_last_observed_at"
 INTERVAL_COUNT_COLUMN = "state_interval_observation_count"
 INTERVAL_SECONDS_COLUMN = "state_interval_effective_poll_seconds"
 INTERVAL_OFFSETS_US_COLUMN = "state_interval_observation_offsets_us"
+# A data interval's first entry in its dataset's times stream; its repeats are the entries after it.
+INTERVAL_FIRST_TIME_INDEX_COLUMN = "state_interval_first_time_index"
 
 INTERVAL_COLUMNS = (
     INTERVAL_FIRST_COLUMN,
@@ -16,6 +18,7 @@ INTERVAL_COLUMNS = (
     INTERVAL_COUNT_COLUMN,
     INTERVAL_SECONDS_COLUMN,
     INTERVAL_OFFSETS_US_COLUMN,
+    INTERVAL_FIRST_TIME_INDEX_COLUMN,
 )
 
 # Move on every sample, changed or not, so they are not part of state.
@@ -47,6 +50,7 @@ RECORDER_METADATA_FIELDS = frozenset(
         "snapshot_state_changed",
         "synthetic_observation",
         "synthetic_observation_index",
+        "time_index",
         *INTERVAL_COLUMNS,
     }
 )

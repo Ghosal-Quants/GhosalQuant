@@ -1,16 +1,18 @@
+from array import array
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
-from typing import Any, AsyncIterable, Callable, Iterable, Iterator, Mapping
+from typing import Any, AsyncIterable, Iterable, Iterator, Mapping
 import heapq
 
-from ..core.types import SourceEvent
+from ..core.types import OrderBook, SourceEvent
 from ..recording.events import (
     BAR_KIND,
     DATA_KIND,
     ORDER_BOOK_KIND,
     PUBLIC_TRADE_KIND,
+    RecordFormatError,
     data_point_from_record,
     event_time_from_record,
     market_event_from_record,
@@ -19,6 +21,7 @@ from ..recording.events import (
 from ..recording.intervals import (
     INTERVAL_COUNT_COLUMN,
     INTERVAL_FIRST_COLUMN,
+    INTERVAL_FIRST_TIME_INDEX_COLUMN,
     INTERVAL_LAST_COLUMN,
     INTERVAL_OFFSETS_US_COLUMN,
     INTERVAL_SECONDS_COLUMN,
@@ -26,6 +29,7 @@ from ..recording.intervals import (
 )
 from ..recording.recorder import (
     DATA_DIRECTORY,
+    TIMES_DIRECTORY,
     BarRecorder,
     MarketEventRecorder,
     OrderBookRecorder,
@@ -140,31 +144,95 @@ class RecordedDataSource(DataSource):
             ]
         return self._stream(self.stream_path(kind), _BOOKS if kind == ORDER_BOOK_KIND else None)
 
-    def _stream(self, path: Path, states: "_States | None") -> list[DataSource]:
+    def _stream(self, path: Path, states: "_Books | None") -> list[DataSource]:
         if not path.is_file() and not path.with_suffix(".segments").is_dir():
             return []
         if states is None or not self.rehydrate_unchanged:
             return [_RecordedStream(self, path, symbols=self.symbols)]
         intervals = _interval_index(path)
+        if states is _DATA_POINTS:
+            times = _DatasetTimes(path.parent / TIMES_DIRECTORY / path.name)
+            for event_index, interval in times.ended.items():
+                intervals.setdefault(event_index, interval)
+            states = _DataPoints(times)
         return [_RecordedStream(self, path, symbols=self.symbols, intervals=intervals, states=states)]
 
 
-class _States:
-    """How a stream of change-only records becomes events: built once per record, retimed per repeat."""
+class _Books:
+    """A book stands until the next record; its repeats are rebuilt from the interval's cadence or offsets."""
 
-    __slots__ = ("build", "retime")
+    by_symbol = False
 
-    def __init__(
-        self,
-        build: Callable[[Mapping[str, Any]], SourceEvent],
-        retime: Callable[[SourceEvent, datetime], SourceEvent],
-    ) -> None:
-        self.build = build
-        self.retime = retime
+    def observations(self, record: Mapping[str, Any]) -> Iterator[tuple[datetime, SourceEvent]]:
+        book: OrderBook | None = None
+        for row in iter_rehydrated_records([record]):
+            if book is None:
+                book = order_book_from_record(row)
+            else:
+                book = book.replace(time_stamp=event_time_from_record(row), sequence=None)
+            yield _as_utc(row["observed_at"]), book
 
 
-_BOOKS = _States(order_book_from_record, lambda book, at: book.replace(time_stamp=at, sequence=None))
-_DATA_POINTS = _States(data_point_from_record, lambda point, at: replace(point, time_stamp=at))
+class _DataPoints:
+    """A data point's repeats are the entries of its dataset's times stream its interval covers."""
+
+    by_symbol = True
+
+    def __init__(self, times: "_DatasetTimes") -> None:
+        self._times = times
+
+    def observations(self, record: Mapping[str, Any]) -> Iterator[tuple[datetime, SourceEvent]]:
+        point = data_point_from_record(record)
+        yield _as_utc(point.time_stamp), point
+        first = int(record.get(INTERVAL_FIRST_TIME_INDEX_COLUMN) or 0)
+        if first < 1:
+            return
+        for index in range(first + 1, first + int(record.get(INTERVAL_COUNT_COLUMN) or 1)):
+            at = self._times.at(index)
+            if at is not None:
+                yield _as_utc(at), replace(point, time_stamp=at)
+
+
+class _DatasetTimes:
+    """Every time a dataset was observed, eight bytes each, and the intervals written as they ended."""
+
+    def __init__(self, path: Path) -> None:
+        self._micros = array("q")
+        self._first_index = 1
+        self._aware: bool | None = None
+        self.ended: dict[int, dict[str, Any]] = {}
+        for row in iter_stream_records(path):
+            index = int(row.get("time_index") or 0)
+            at = event_time_from_record(row)
+            if self._aware is None:
+                self._aware, self._first_index = at.tzinfo is not None, index
+            elif self._aware != (at.tzinfo is not None):
+                raise RecordFormatError(f"{path} mixes naive and aware times")
+            while self._first_index + len(self._micros) < index:
+                self._micros.append(_MISSING)
+            if self._first_index + len(self._micros) == index:
+                self._micros.append((at - self._epoch) // _MICROSECOND)
+            for interval in row.get("ended") or ():
+                if isinstance(interval, Mapping) and int(interval.get(INTERVAL_COUNT_COLUMN) or 1) > 1:
+                    self.ended[int(interval.get("event_index") or 0)] = _interval_columns(interval)
+
+    @property
+    def _epoch(self) -> datetime:
+        return _EPOCH_UTC if self._aware else _EPOCH_NAIVE
+
+    def at(self, index: int) -> datetime | None:
+        position = index - self._first_index
+        if not 0 <= position < len(self._micros) or self._micros[position] == _MISSING:
+            return None
+        return self._epoch + timedelta(microseconds=self._micros[position])
+
+
+_BOOKS = _Books()
+_DATA_POINTS = object()
+_MISSING = -(2**63)
+_MICROSECOND = timedelta(microseconds=1)
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_EPOCH_NAIVE = datetime(1970, 1, 1)
 
 
 class _RecordedStream(DataSource):
@@ -175,7 +243,7 @@ class _RecordedStream(DataSource):
         *,
         symbols: frozenset[str] | None,
         intervals: Mapping[int, Mapping[str, Any]] | None = None,
-        states: _States | None = None,
+        states: _Books | _DataPoints | None = None,
     ) -> None:
         self._owner = owner
         self._path = path
@@ -219,13 +287,14 @@ class _RecordedStream(DataSource):
         """
         heap: list[tuple[datetime, int, int, SourceEvent, Iterator[tuple[datetime, SourceEvent]]]] = []
         ranks: dict[str, int] = {}
+        by_symbol = self._states.by_symbol
         sequence = count()
 
         def advance(cursor: Iterator[tuple[datetime, SourceEvent]]) -> None:
             observation = next(cursor, None)
             if observation is not None:
                 observed_at, event = observation
-                rank = ranks.setdefault(event.symbol, len(ranks))
+                rank = event.symbol if by_symbol else ranks.setdefault(event.symbol, len(ranks))
                 heapq.heappush(heap, (observed_at, rank, next(sequence), event, cursor))
 
         def release(until: datetime | None) -> Iterator[SourceEvent]:
@@ -238,19 +307,8 @@ class _RecordedStream(DataSource):
             yield from release(_record_time(record))
             interval = self._intervals.get(int(record.get("event_index") or 0))
             expanded = record if interval is None else dict(record) | dict(interval)
-            advance(_observations(expanded, self._states))
+            advance(self._states.observations(expanded))
         yield from release(None)
-
-
-def _observations(record: Mapping[str, Any], states: _States) -> Iterator[tuple[datetime, SourceEvent]]:
-    """The record's event at each time it was observed. Its state never changes, so it is built once."""
-    event: SourceEvent | None = None
-    for row in iter_rehydrated_records([record]):
-        if event is None:
-            event = states.build(row)
-        else:
-            event = states.retime(event, event_time_from_record(row))
-        yield _as_utc(row["observed_at"]), event
 
 
 def _state_path(path: Path) -> Path:
@@ -323,6 +381,7 @@ def _interval_columns(interval: Mapping[str, Any]) -> dict[str, Any]:
             INTERVAL_COUNT_COLUMN,
             INTERVAL_SECONDS_COLUMN,
             INTERVAL_OFFSETS_US_COLUMN,
+            INTERVAL_FIRST_TIME_INDEX_COLUMN,
         )
         if column in interval
     }

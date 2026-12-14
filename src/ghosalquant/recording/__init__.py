@@ -20,6 +20,7 @@ from .events import (
 )
 from .intervals import (
     INTERVAL_COLUMNS,
+    INTERVAL_FIRST_TIME_INDEX_COLUMN,
     INTERVAL_COUNT_COLUMN,
     INTERVAL_FIRST_COLUMN,
     INTERVAL_LAST_COLUMN,
@@ -35,6 +36,7 @@ from .intervals import (
 )
 from .recorder import (
     DATA_DIRECTORY,
+    TIMES_DIRECTORY,
     BarRecorder,
     DataRecorder,
     MarketEventRecorder,
@@ -83,6 +85,7 @@ __all__ = [
     "public_trade_record",
     "record_kind",
     "INTERVAL_COLUMNS",
+    "INTERVAL_FIRST_TIME_INDEX_COLUMN",
     "INTERVAL_COUNT_COLUMN",
     "INTERVAL_FIRST_COLUMN",
     "INTERVAL_LAST_COLUMN",
@@ -96,6 +99,7 @@ __all__ = [
     "state_checksum",
     "with_interval_observation_times",
     "DATA_DIRECTORY",
+    "TIMES_DIRECTORY",
     "BarRecorder",
     "DataRecorder",
     "MarketEventRecorder",

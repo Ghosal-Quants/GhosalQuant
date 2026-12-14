@@ -536,7 +536,7 @@ stops the others.
 
 `PolledDataSource(dataset, fetch, *, every, clock=...)` turns any function into a feed. `fetch` may be plain or
 `async`; a plain one runs in a worker thread so it never blocks the loop. It returns `{symbol: {name: value}}`, and
-each poll yields one point per symbol, all stamped with `clock()` read after `fetch` returned. A poll that raises,
+each poll yields one point per symbol, in symbol order, all stamped with `clock()` read after `fetch` returned. A poll that raises,
 returns something other than a mapping or holds a value a `DataPoint` refuses is logged and skipped whole, so a
 strategy never sees half a poll; the feed carries on at the next one. Polls start `every` apart. A poll that
 overruns is followed by the next at once, and the polls it missed are not made up. The feed runs until it is cancelled.
@@ -1158,7 +1158,7 @@ Readers do not need to know which part of a stream is sealed:
 | `OrderBookRecorder` | `order_book_events.jsonl` | Writes a book only when it changes, to `depth` levels when capped, or after a silence longer than `max_gap_seconds`. |
 | `PublicTradeRecorder` | `public_trades.jsonl` | Drops prints already seen, by symbol and id, against a bounded window (`max_tracked_trade_ids`). A print with no id is always recorded. |
 | `BarRecorder` | `bars.jsonl` | Writes bars as they arrive. |
-| `DataRecorder` | `data/<dataset>.jsonl` | Writes a symbol's values only when they change, after a silence longer than `max_gap_seconds`, or when the interval is full. |
+| `DataRecorder` | `data/<dataset>.jsonl` | Writes a symbol's values only when they change, or when they come back after the symbol missed an observation. Each time the dataset was observed is kept once, in `data/times/<dataset>.jsonl`. |
 | `MarketEventRecorder` | all of the above | Routes a mixed stream by type, and data points by dataset, opening each stream on first use. |
 
 Each keeps a checkpoint beside its stream. The stream is the write-ahead record, so a process killed between
@@ -1169,11 +1169,12 @@ recording is readable without the framework. A data point's record nests its val
 like a clock (`updated_at`) is kept as state. Its `observed_at` is its `time_stamp`;
 recording one as observed at another time raises.
 
-A data interval keeps the exact time of every observation in `INTERVAL_OFFSETS_US_COLUMN`, so a feed that stopped and
-came back unchanged replays with the same gap. An interval holds at most `max_interval_observations` (1,000); the
-next observation starts a new record of the same state with the reason `interval_full`. `MarketEventRecorder` passes
-`data_max_gap_seconds` to its data recorders, apart from the books' `max_gap_seconds`: a feed polled every few
-minutes would otherwise end every interval under a gap set for books.
+A poll's points share one time, so a dataset keeps each time it was observed once, numbered, in its times stream. A
+data interval names the stretch of those times its record stood through
+(`INTERVAL_FIRST_TIME_INDEX_COLUMN` and the count), so its repeats replay at their exact times, and a feed that
+stopped and came back unchanged replays with the same gap. A symbol missing from one observation ends its interval:
+the interval is written with the next time and leaves the checkpoint, so the checkpoint holds only the symbols still
+being observed. A feed whose symbols come and go, such as one series per trading day, keeps a small checkpoint.
 
 ### 13.3 State Intervals
 A polled feed repeats the same book many times. Storing every repeat wastes space; storing only the changes loses
@@ -1207,7 +1208,7 @@ some instruments with all of a dataset, merge two recorded sources. Prints repla
 Books are stored only when they change, but a replay puts the repeats back by default, so a strategy is woken as
 often as it was live. A strategy that pulls its quote after thirty stale seconds needs a tick during those seconds
 to notice. Pass `rehydrate_unchanged=False` for the changes only. Data points come back the same way, each at the
-exact time it was observed.
+exact time it was observed, reading the dataset's times stream once at eight bytes a time.
 
 Restoring the repeats stays streaming. Each record becomes a cursor holding one row at a time, ordered in a heap by
 observation time; reading a record at `t` releases everything before `t`, since nothing later can be older than the
@@ -1218,8 +1219,8 @@ and once to replay.
 A replay drives a strategy the same way the live session did — same events, signals, orders, fills, PnL and equity
 curve — with one exception. Change detection hashes the symbol and the levels, not `sequence`, so a reconstructed
 observation has no sequence number of its own and reports `None`; reusing the last one would break a consumer's gap
-check. Recorded observations keep the number they arrived with. Observations sharing a timestamp replay in the order
-their symbols first appeared.
+check. Recorded observations keep the number they arrived with. Books sharing a timestamp replay in the order their
+symbols first appeared; data points sharing one replay in symbol order, the order `PolledDataSource` yields a poll in.
 
 ## 14 Scenarios
 `ghosalquant.data_layer.shocks` answers "what would the strategy have done if the market had gapped" by replaying
