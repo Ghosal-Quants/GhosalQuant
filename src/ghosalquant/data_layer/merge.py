@@ -70,7 +70,7 @@ class LiveMergedDataSource(DataSource):
 
     Each source runs in its own task and feeds one bounded queue, so a feed polled every few
     minutes never holds up a streaming one. A full queue holds a source back until the consumer
-    catches up: nothing is dropped, reordered or restamped. The stream ends when every source has.
+    catches up, so no event is dropped. The stream ends when every source has.
     A source that raises ends it with that error, and the other sources are cancelled, as they
     are when the consumer stops iterating.
     """
