@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Iterable, Union
 
-from ..core.types import Bar, Fill, Order, OrderBook, PublicTrade, Signal
+from ..core.types import Bar, DataPoint, Fill, Order, OrderBook, PublicTrade, Signal
 from .context import StrategyContext
 
 SignalResult = Union[Signal, Iterable[Signal], None]
@@ -55,6 +55,15 @@ class Strategy(ABC):
 
     def on_public_trade(self, trade: PublicTrade, context: StrategyContext) -> SignalResult:
         """Called for each ``PublicTrade`` (a print on the public tape). Same contract as ``on_order_book``."""
+        return None
+
+    # ----- Alternative data (no-op by default) ----- #
+
+    def on_data(self, data: DataPoint, context: StrategyContext) -> SignalResult:
+        """
+        Called for each ``DataPoint``. ``context`` is the one for ``data.symbol``. Same contract as
+        ``on_order_book``. A data point never marks the portfolio or reaches the broker.
+        """
         return None
 
     # ----- Order lifecycle ----- #
