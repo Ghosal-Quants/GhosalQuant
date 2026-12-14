@@ -2,7 +2,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import AsyncIterable
 
-from ..core.types import Bar, BookLevel, MarketEvent, OrderBook, PublicTrade
+from ..core.types import Bar, BookLevel, DataPoint, OrderBook, PublicTrade, SourceEvent
 from .datasource_base import DataSource
 
 
@@ -27,7 +27,7 @@ class Shock:
         if self.depth_fraction < 0.0:
             raise ValueError("depth_fraction must be >= 0")
 
-    def applies(self, event: MarketEvent) -> bool:
+    def applies(self, event: SourceEvent) -> bool:
         if self.symbols is not None and event.symbol not in self.symbols:
             return False
         return self.at is None or event.time_stamp >= self.at
@@ -42,8 +42,12 @@ class Shock:
         return size * self.depth_fraction
 
 
-def shocked(event: MarketEvent, *shocks: Shock) -> MarketEvent:
-    """The event as it would have been under these shocks, applied in order."""
+def shocked(event: SourceEvent, *shocks: Shock) -> SourceEvent:
+    """
+    The event as it would have been under these shocks, applied in order.
+
+    A data point has no price or size, so it passes unchanged.
+    """
     for shock in shocks:
         if shock.applies(event):
             event = _apply(event, shock)
@@ -65,13 +69,15 @@ class ShockedDataSource(DataSource):
         self._source = source
         self._shocks = shocks
 
-    async def __aiter__(self) -> AsyncIterable[MarketEvent]:
+    async def __aiter__(self) -> AsyncIterable[SourceEvent]:
         async for event in self._source:
             yield shocked(event, *self._shocks)
 
 
-def _apply(event: MarketEvent, shock: Shock) -> MarketEvent:
+def _apply(event: SourceEvent, shock: Shock) -> SourceEvent:
     match event:
+        case DataPoint():
+            return event
         case OrderBook():
             return event.replace(
                 bids=tuple(_level(level, shock) for level in event.bids),
