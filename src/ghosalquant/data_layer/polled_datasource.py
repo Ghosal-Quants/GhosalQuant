@@ -25,18 +25,8 @@ _sleep = asyncio.sleep
 
 class PolledDataSource(DataSource):
     """
-    A live data feed made from a function that is called every ``every``.
-
-    ``fetch`` returns the values of each symbol, ``symbol -> {name: value}``, and the source turns
-    them into data points stamped with ``clock()`` read once ``fetch`` has returned, so a value is
-    never stamped earlier than it was known. A synchronous ``fetch`` runs in a worker thread so the
-    loop keeps moving.
-
-    The first poll starts at once and the next ones every ``every`` from it; a poll that overruns
-    delays the next one, and the polls it missed are not made up. Every poll yields, changed or
-    not, as a polled book feed does. A poll that fails, or returns values a ``DataPoint`` refuses,
-    yields nothing and is logged, and the next one runs on schedule: a failing feed never stops
-    the loop, and a strategy tells stale data by how long ago its last point came.
+    Call ``fetch`` every ``every`` and yield its ``{symbol: {name: value}}`` as data points stamped
+    when it returned. A poll that fails is logged and skipped whole.
     """
 
     def __init__(

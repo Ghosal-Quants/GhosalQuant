@@ -205,11 +205,7 @@ DATASET_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 class DataPoint:
     """
     Values that are not market data, such as a balance or a price from another venue.
-
-    ``time_stamp`` is when the values reached the system: when a poll's response came back or a
-    message arrived, never when the request was sent. A time the values describe goes in
-    ``values``. ``symbol`` names what they describe, an instrument's symbol when they are about
-    one. ``dataset`` names the feed. ``values`` holds named scalars and is read-only.
+    ``time_stamp`` is when they reached the system, never when the request was sent.
     """
     time_stamp: datetime
     symbol: str
