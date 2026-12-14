@@ -64,6 +64,15 @@ def test_a_poll_yields_one_point_per_symbol_stamped_when_fetch_returned(fake_tim
     ]
 
 
+def test_a_poll_yields_its_points_in_symbol_order(fake_time):
+    def fetch():
+        return {"PEAR": {"price": 2.0}, "APPLE": {"price": 1.0}, "FIG": {"price": 3.0}}
+
+    points = _take(PolledDataSource("item_prices", fetch, every=EVERY), 3)
+
+    assert [p.symbol for p in points] == ["APPLE", "FIG", "PEAR"]
+
+
 def test_a_synchronous_fetch_runs_off_the_loop(fake_time):
     threads = []
 

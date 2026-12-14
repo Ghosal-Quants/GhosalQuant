@@ -365,7 +365,7 @@ def read_balances() -> dict[str, dict[str, float]]:
 balances = PolledDataSource("firm_balances", read_balances, every=timedelta(minutes=1))
 ```
 
-Each poll yields one point per symbol, stamped when `read_balances` returned. A plain function runs in a worker
+Each poll yields one point per symbol, in symbol order, stamped when `read_balances` returned. A plain function runs in a worker
 thread, so a slow request never stalls the loop; an `async` one is awaited. A poll that raises or returns something
 unusable is logged and skipped whole, and the feed carries on at the next one.
 
@@ -418,7 +418,7 @@ await ExecutionSystem(source, SellOnFallingBalance(), portfolio=portfolio, risk_
 ```
 
 The recording keeps each dataset in its own stream, `data/firm_balances.jsonl`, written only when a symbol's values
-change. The time of every repeat is kept too, so a replay hands the strategy the same points at the same times:
+change. Each poll's time is kept once beside it, so a replay hands the strategy the same points at the same times:
 
 ```python
 replay = RecordedDataSource("recordings/2026-03-02")

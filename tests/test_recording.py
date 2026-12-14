@@ -942,17 +942,34 @@ def test_a_data_point_record_round_trips_with_its_values_nested():
     assert events.market_event_record(point) == row
 
 
-def test_the_data_recorder_keeps_changes_only_with_exact_observation_times(tmp_path):
+def times_rows(directory: Path, dataset: str = "firm_balances") -> list[dict]:
+    return data_rows(directory / "times" / f"{dataset}.jsonl")
+
+
+def checkpoint_intervals(directory: Path, dataset: str = "firm_balances") -> dict:
+    return storage.read_checkpoint(directory / f"{dataset}_state.json")["interval_by_symbol"]
+
+
+def test_the_data_recorder_keeps_changes_only_and_each_time_once(tmp_path):
     rows = record_points(tmp_path, [
         make_point(0, balance=1.0), make_point(7, balance=1.0), make_point(9, balance=1.0), make_point(30, balance=2.0),
     ])
 
     assert [row["snapshot_reason"] for row in rows] == ["first_seen", "changed"]
+    assert [row["time_index"] for row in rows] == [1, 4]
     previous = rows[1]["previous_snapshot_interval"]
-    assert previous[intervals.INTERVAL_OFFSETS_US_COLUMN] == [0, 7_000_000, 9_000_000]
-    assert intervals.interval_observation_times(rows[0] | previous) == (
-        T0, T0 + timedelta(seconds=7), T0 + timedelta(seconds=9),
-    )
+    assert previous[intervals.INTERVAL_FIRST_TIME_INDEX_COLUMN] == 1
+    assert previous[intervals.INTERVAL_COUNT_COLUMN] == 3
+    assert [(row["time_index"], row["observed_at"]) for row in times_rows(tmp_path)] == [
+        (index, (T0 + timedelta(seconds=second)).isoformat()) for index, second in enumerate((0, 7, 9, 30), 1)
+    ]
+
+
+def test_points_of_one_poll_share_one_time(tmp_path):
+    record_points(tmp_path, [make_point(0, symbol="ACME"), make_point(0, symbol="BETA"),
+                             make_point(10, symbol="ACME"), make_point(10, symbol="BETA")])
+
+    assert [row["time_index"] for row in times_rows(tmp_path)] == [1, 2]
 
 
 def test_a_value_named_like_a_clock_is_state(tmp_path):
@@ -964,21 +981,30 @@ def test_a_value_named_like_a_clock_is_state(tmp_path):
     assert [row["snapshot_reason"] for row in rows] == ["first_seen", "changed"]
 
 
-def test_an_interval_holds_at_most_max_interval_observations(tmp_path):
-    rows = record_points(tmp_path, [make_point(second, balance=1.0) for second in range(7)], max_interval_observations=3)
+def test_a_symbol_missing_from_an_observation_ends_its_interval_and_leaves_the_checkpoint(tmp_path):
+    record_points(tmp_path, [
+        make_point(0, symbol="ACME"), make_point(0, symbol="BETA"),
+        make_point(10, symbol="ACME"), make_point(10, symbol="BETA"),
+        make_point(20, symbol="ACME"),
+        make_point(30, symbol="ACME"),
+    ])
 
-    assert [row["snapshot_reason"] for row in rows] == ["first_seen", "interval_full", "interval_full"]
-    assert [row["snapshot_state_changed"] for row in rows] == [True, False, False]
-    assert [row["previous_snapshot_interval"][intervals.INTERVAL_COUNT_COLUMN] for row in rows[1:]] == [3, 3]
+    assert set(checkpoint_intervals(tmp_path)) == {"ACME"}
+    ended = times_rows(tmp_path)[3]["ended"]
+    assert [(interval["symbol"], interval[intervals.INTERVAL_COUNT_COLUMN]) for interval in ended] == [("BETA", 2)]
+
+    with DataRecorder(tmp_path, dataset="firm_balances", recording_session_id="s2") as recorder:
+        recorder.record(make_point(40, symbol="BETA"))
+    beta = [row for row in data_rows(tmp_path / "firm_balances.jsonl") if row["symbol"] == "BETA"]
+    assert [row["snapshot_reason"] for row in beta] == ["first_seen", "after_gap"]
+    assert "previous_snapshot_interval" not in beta[-1]
 
 
-def test_max_gap_seconds_ends_a_data_interval(tmp_path):
-    rows = record_points(
-        tmp_path, [make_point(0, balance=1.0), make_point(30, balance=1.0), make_point(200, balance=1.0)],
-        max_gap_seconds=60,
-    )
+def test_a_sliding_window_keeps_the_checkpoint_to_the_symbols_still_observed(tmp_path):
+    polls = [[make_point(10 * poll, symbol=f"DAY{day:02d}") for day in range(poll, poll + 3)] for poll in range(20)]
+    record_points(tmp_path, [point for poll in polls for point in poll])
 
-    assert [row["snapshot_reason"] for row in rows] == ["first_seen", "after_gap"]
+    assert set(checkpoint_intervals(tmp_path)) <= {"DAY17", "DAY18", "DAY19", "DAY20", "DAY21"}
 
 
 def test_a_reopened_data_recorder_starts_a_session_record_carrying_the_open_interval(tmp_path):
@@ -988,17 +1014,39 @@ def test_a_reopened_data_recorder_starts_a_session_record_carrying_the_open_inte
     rows = data_rows(tmp_path / "firm_balances.jsonl")
 
     assert [row["snapshot_reason"] for row in rows] == ["first_seen", "session_start"]
-    assert rows[-1]["previous_snapshot_interval"][intervals.INTERVAL_OFFSETS_US_COLUMN] == [0, 5_000_000]
+    previous = rows[-1]["previous_snapshot_interval"]
+    assert (previous[intervals.INTERVAL_FIRST_TIME_INDEX_COLUMN], previous[intervals.INTERVAL_COUNT_COLUMN]) == (1, 2)
+    assert [row["time_index"] for row in times_rows(tmp_path)] == [1, 2, 3]
+
+
+def test_records_written_after_the_last_checkpoint_survive_a_crash(tmp_path):
+    state = tmp_path / "firm_balances_state.json"
+    record_points(tmp_path, [make_point(0, symbol="ACME"), make_point(0, symbol="BETA")])
+    before = state.read_bytes()
+    with DataRecorder(tmp_path, dataset="firm_balances", recording_session_id="s2") as recorder:
+        recorder.record(make_point(10, symbol="ACME", balance=2.0))
+        recorder.record(make_point(20, symbol="ACME", balance=2.0))
+    state.write_bytes(before)
+
+    with DataRecorder(tmp_path, dataset="firm_balances", recording_session_id="s3") as recorder:
+        recorder.record(make_point(30, symbol="ACME", balance=2.0))
+    rows = data_rows(tmp_path / "firm_balances.jsonl")
+
+    # The repeat at 20 came after the last checkpoint, so the recorder sees a gap before 30.
+    assert [row["snapshot_reason"] for row in rows if row["symbol"] == "ACME"] == ["first_seen", "changed", "after_gap"]
+    assert [row["time_index"] for row in times_rows(tmp_path)] == [1, 2, 3, 4]
+    assert set(checkpoint_intervals(tmp_path)) == {"ACME"}
 
 
 def test_the_data_recorder_checks_its_settings_and_points(tmp_path):
     with pytest.raises(ValueError):
         DataRecorder(tmp_path, dataset="firm balances")
-    with pytest.raises(ValueError):
-        DataRecorder(tmp_path, dataset="firm_balances", max_interval_observations=0)
     with DataRecorder(tmp_path, dataset="firm_balances") as recorder:
         with pytest.raises(ValueError):
             recorder.record(make_point(0, dataset="item_prices"))
+        recorder.record(make_point(0))
+        with pytest.raises(ValueError):
+            recorder.record(replace(make_point(5), time_stamp=(T0 + timedelta(seconds=5)).replace(tzinfo=None)))
 
 
 def test_the_market_event_recorder_gives_each_dataset_its_own_stream(tmp_path):
@@ -1010,6 +1058,7 @@ def test_the_market_event_recorder_gives_each_dataset_its_own_stream(tmp_path):
         assert set(recorder.recorders) == {"order_book", "data/firm_balances", "data/item_prices"}
     assert (tmp_path / "data" / "firm_balances.jsonl").is_file()
     assert (tmp_path / "data" / "item_prices.jsonl").is_file()
+    assert (tmp_path / "data" / "times" / "firm_balances.jsonl").is_file()
     assert (tmp_path / "order_book_events.jsonl").is_file()
 
 
@@ -1050,11 +1099,34 @@ def test_a_recorded_session_replays_its_data_points_at_the_same_times(tmp_path):
     assert only_points(replay(tmp_path)) == only_points(live)
 
 
-def test_every_observation_past_max_interval_observations_replays(tmp_path):
+def test_a_long_unchanged_run_is_one_record_and_replays_every_observation(tmp_path):
     record_session(tmp_path, [make_point(second, balance=1.0) for second in range(2_500)])
 
-    assert len(data_rows(tmp_path / "data" / "firm_balances.jsonl")) == 3
+    assert len(data_rows(tmp_path / "data" / "firm_balances.jsonl")) == 1
     assert [point.time_stamp for point in replay(tmp_path)] == [T0 + timedelta(seconds=s) for s in range(2_500)]
+
+
+def test_points_sharing_a_time_replay_in_the_order_a_poll_yields_them(tmp_path):
+    live = [
+        make_point(0, symbol="PEAR"),
+        make_point(10, symbol="APPLE"), make_point(10, symbol="PEAR"),
+        make_point(20, symbol="APPLE"), make_point(20, symbol="PEAR"),
+    ]
+    record_session(tmp_path, live)
+
+    assert replay(tmp_path) == live
+
+
+def test_a_symbol_that_misses_a_poll_replays_with_the_gap(tmp_path):
+    live = [
+        make_point(0, symbol="ACME"), make_point(0, symbol="BETA"),
+        make_point(10, symbol="ACME"), make_point(10, symbol="BETA"),
+        make_point(20, symbol="ACME"),
+        make_point(30, symbol="ACME"), make_point(30, symbol="BETA"),
+    ]
+    record_session(tmp_path, live)
+
+    assert replay(tmp_path) == live
 
 
 def test_rehydrate_unchanged_false_replays_data_changes_only(tmp_path):

@@ -25,8 +25,8 @@ _sleep = asyncio.sleep
 
 class PolledDataSource(DataSource):
     """
-    Call ``fetch`` every ``every`` and yield its ``{symbol: {name: value}}`` as data points stamped
-    when it returned. A poll that fails is logged and skipped whole.
+    Call ``fetch`` every ``every`` and yield its ``{symbol: {name: value}}`` as data points in symbol
+    order, stamped when it returned. A poll that fails is logged and skipped whole.
     """
 
     def __init__(
@@ -71,10 +71,11 @@ class PolledDataSource(DataSource):
             logger.warning("Skipping a %s poll: fetch returned %s, not a mapping", self.dataset, type(result).__name__)
             return []
         try:
-            return [
+            points = [
                 DataPoint(time_stamp=at, symbol=symbol, dataset=self.dataset, values=values)
                 for symbol, values in result.items()
             ]
         except (TypeError, ValueError) as exc:
             logger.warning("Skipping a %s poll: %s", self.dataset, exc)
             return []
+        return sorted(points, key=lambda point: point.symbol)
