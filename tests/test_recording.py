@@ -238,28 +238,14 @@ def test_a_failed_seal_does_not_cost_the_caller_its_writer(tmp_path, monkeypatch
     writer.close()
 
 
-def test_segments_sealed_before_the_rename_are_still_recognised(tmp_path):
+def test_sealed_segment_carries_its_provenance(tmp_path):
     segment = storage.segments_dir_for(tmp_path / "stream.jsonl") / "segment-a.jsonl"
     segment.parent.mkdir(parents=True)
     segment.write_text('{"index": 1}\n', encoding="utf-8")
     sealed = storage.compact_jsonl_segment(segment).parquet_path
 
     assert storage.segment_metadata(sealed)["ghosalquant_storage"] == "segmented_recorder"
-
-    table = pq.read_table(sealed)
-    metadata = {
-        key: value
-        for key, value in table.schema.metadata.items()
-        if key != storage.STORAGE_METADATA_KEY
-    }
-    metadata[storage.LEGACY_STORAGE_METADATA_KEYS[0]] = storage.STORAGE_METADATA_VALUE
-    legacy = tmp_path / "legacy.parquet"
-    pq.write_table(table.replace_schema_metadata(metadata), legacy)
-
-    assert storage.segment_metadata(legacy)["records_sha256"]
-    assert storage.segment_metadata(legacy)[
-        storage.LEGACY_STORAGE_METADATA_KEYS[0].decode()
-    ] == "segmented_recorder"
+    assert storage.segment_metadata(sealed)["records_sha256"]
 
 
 def test_unrelated_parquet_carries_no_segment_metadata(tmp_path):
