@@ -48,7 +48,6 @@ from .recorder import (
     StreamRecorder,
 )
 from .storage import (
-    LEGACY_STORAGE_METADATA_KEYS,
     STORAGE_METADATA_KEY,
     CompactedSegment,
     RecorderStorageError,
@@ -109,7 +108,6 @@ __all__ = [
     "RecordedData",
     "RecordedTrades",
     "StreamRecorder",
-    "LEGACY_STORAGE_METADATA_KEYS",
     "STORAGE_METADATA_KEY",
     "CompactedSegment",
     "RecorderStorageError",

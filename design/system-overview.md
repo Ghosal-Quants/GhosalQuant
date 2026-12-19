@@ -1149,7 +1149,7 @@ Readers do not need to know which part of a stream is sealed:
 | `last_stream_record(path)` | The newest record, read from the tail. |
 | `stream_source_files(path)` | The files backing a stream, sealed segments preferred over their logs. |
 | `discover_logical_streams(root)` | Every stream under a directory, named by its `.jsonl` path. |
-| `segment_metadata(path)` | A sealed segment's provenance. Segments stamped before this package was upstreamed are still read. |
+| `segment_metadata(path)` | A sealed segment's provenance. |
 | `read_checkpoint` / `write_checkpoint` | Recorder state, replaced atomically. |
 
 ### 13.2 Recorders

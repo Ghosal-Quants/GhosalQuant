@@ -23,8 +23,6 @@ SEGMENT_TIME_FORMAT = "%Y%m%dT%H%M%S"
 
 STORAGE_METADATA_KEY = b"ghosalquant_storage"
 STORAGE_METADATA_VALUE = b"segmented_recorder"
-# Segments sealed before this package was upstreamed are still read.
-LEGACY_STORAGE_METADATA_KEYS = (b"legacy_storage",)
 
 # Checked in order; the first one present wins.
 CLOCK_FIELDS = ("observed_at", "first_observed_at", "recorded_at", "started_at", "time_stamp")
@@ -382,15 +380,10 @@ def compact_jsonl_segment(path: str | Path) -> CompactedSegment:
 
 
 def segment_metadata(path: str | Path) -> dict[str, str]:
-    """
-    The provenance a sealed segment carries, or nothing if it is not a recorder segment.
-
-    Segments stamped before this package was upstreamed use a different key and are still read.
-    """
+    """The provenance a sealed segment carries, or nothing if it is not a recorder segment."""
     with pq.ParquetFile(Path(path)) as segment:
         metadata = segment.schema_arrow.metadata or {}
-    keys = (STORAGE_METADATA_KEY, *LEGACY_STORAGE_METADATA_KEYS)
-    if not any(metadata.get(key) == STORAGE_METADATA_VALUE for key in keys):
+    if metadata.get(STORAGE_METADATA_KEY) != STORAGE_METADATA_VALUE:
         return {}
     return {
         key.decode("utf-8", "replace"): value.decode("utf-8", "replace")
