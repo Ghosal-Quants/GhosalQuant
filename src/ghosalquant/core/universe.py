@@ -1,11 +1,4 @@
-"""
-The symbols a run trades, as a single object that grows while the run goes on.
-
-The config seeds it, and components ask it for the current symbols or subscribe to hear each one that
-joins, so a symbol listed mid-run reaches them without a restart. Every symbol must be served by one of
-its data sources. ``ListingCheck`` asks a venue for new listings on a timer. A replay feeds it from
-``RecordedListings`` at the times the symbols listed, so each joins a simulated run when it joined live.
-"""
+"""The symbols a run trades. Live, it grows as new symbols list; a replay grows it at the times they listed."""
 
 import asyncio
 from bisect import insort
@@ -37,15 +30,13 @@ class UnservedSymbol(ValueError):
 
 @runtime_checkable
 class SymbolSource(Protocol):
-    """A data source the universe checks each symbol against. One that also has ``track`` is told about
-    each symbol that joins, so its data starts flowing with no other wiring."""
+    """A data source that must serve each symbol. If it has ``track``, it is told about each symbol that joins."""
 
     def serves(self, listing: Listing) -> bool: ...
 
 
 class Universe:
-    """Symbols only join: one that a venue stops listing stays, so a position in it is still managed. With
-    no ``sources``, any symbol is accepted."""
+    """Symbols only join, so a delisted position is still managed. Without ``sources``, any symbol is accepted."""
 
     def __init__(self, listings: Iterable[Listing] = (), *, sources: Iterable[SymbolSource] = ()) -> None:
         self._by_symbol: dict[str, Listing] = {}
@@ -100,8 +91,7 @@ class Universe:
         return UniverseMapping(self, value)
 
     def add(self, listing: Listing) -> bool:
-        """Add a symbol not yet in the universe and tell every listener. The first listener error is
-        raised once all of them have run."""
+        """Add a new symbol and tell every listener. The first listener error is raised after all have run."""
         if listing.symbol in self._by_symbol:
             return False
         self._check_served(listing)
@@ -184,8 +174,7 @@ class RecordedListings:
 
 
 class ListingCheck:
-    """Asks a venue for its listings every ``interval_seconds`` and adds each new one ``admit`` accepts.
-    ``admit`` returns the listing to add, possibly with its terms filled in, or ``None`` to leave it out."""
+    """Checks a venue's listings every ``interval_seconds`` and adds each listing ``admit`` returns."""
 
     def __init__(
         self,
