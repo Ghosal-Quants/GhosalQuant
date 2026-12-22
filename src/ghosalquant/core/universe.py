@@ -9,6 +9,7 @@ its data sources. ``ListingCheck`` asks a venue for new listings on a timer. A r
 
 import asyncio
 from bisect import insort
+from collections.abc import Iterator, Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Iterable, Protocol, runtime_checkable
@@ -90,6 +91,14 @@ class Universe:
     def subscribe(self, listener: Callable[[Listing], None]) -> None:
         self._listeners.append(listener)
 
+    def select(self, predicate: Callable[[Listing], bool]) -> "UniverseSelection":
+        """The symbols ``predicate`` admits, kept current as symbols join."""
+        return UniverseSelection(self, predicate)
+
+    def mapping(self, value: Callable[[Listing], Any]) -> "UniverseMapping":
+        """Each symbol's ``value``, kept current as symbols join; a symbol whose value is None is left out."""
+        return UniverseMapping(self, value)
+
     def add(self, listing: Listing) -> bool:
         """Add a symbol not yet in the universe and tell every listener. The first listener error is
         raised once all of them have run."""
@@ -109,6 +118,49 @@ class Universe:
         if error is not None:
             raise error
         return True
+
+
+class UniverseSelection(AbstractSet[str]):
+    def __init__(self, universe: Universe, predicate: Callable[[Listing], bool]) -> None:
+        self._universe = universe
+        self._predicate = predicate
+
+    @classmethod
+    def _from_iterable(cls, symbols: Iterable[str]) -> frozenset[str]:
+        return frozenset(symbols)
+
+    def __contains__(self, symbol: object) -> bool:
+        return symbol in self._universe and self._predicate(self._universe.listing(symbol))
+
+    def __iter__(self) -> Iterator[str]:
+        return (symbol for symbol in self._universe.symbols if self._predicate(self._universe.listing(symbol)))
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __repr__(self) -> str:
+        return f"UniverseSelection({sorted(self)!r})"
+
+
+class UniverseMapping(Mapping[str, Any]):
+    def __init__(self, universe: Universe, value: Callable[[Listing], Any]) -> None:
+        self._universe = universe
+        self._value = value
+
+    def __getitem__(self, symbol: str) -> Any:
+        found = self._value(self._universe.listing(symbol)) if symbol in self._universe else None
+        if found is None:
+            raise KeyError(symbol)
+        return found
+
+    def __iter__(self) -> Iterator[str]:
+        return (symbol for symbol in self._universe.symbols if self._value(self._universe.listing(symbol)) is not None)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __repr__(self) -> str:
+        return f"UniverseMapping({dict(self)!r})"
 
 
 class RecordedListings:

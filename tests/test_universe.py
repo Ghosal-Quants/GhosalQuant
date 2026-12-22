@@ -111,3 +111,21 @@ def test_a_listing_check_adds_what_the_admission_rule_accepts():
     assert [listing.symbol for listing in check.run_once()] == ["NEW"]
     assert check.run_once() == []
     assert universe.symbols == ("AAA", "NEW")
+
+
+def test_a_selection_follows_the_universe_as_symbols_join() -> None:
+    universe = Universe([Listing("AAA", T0)])
+    equities = universe.select(lambda listing: listing.kind == "equity")
+    options = universe.select(lambda listing: listing.kind == "option")
+    universe.add(Listing("BBB", T0, kind="option"))
+    universe.add(Listing("CCC", T0))
+    assert sorted(equities) == ["AAA", "CCC"] and "BBB" not in equities and len(equities) == 2
+    assert set(options) == {"BBB"} and equities | options == {"AAA", "BBB", "CCC"}
+
+
+def test_a_mapping_follows_the_universe_and_leaves_out_symbols_without_a_value() -> None:
+    universe = Universe([Listing("AAA", T0, terms=1.0)])
+    terms = universe.mapping(lambda listing: listing.terms)
+    universe.add(Listing("BBB", T0))
+    universe.add(Listing("CCC", T0, terms=3.0))
+    assert dict(terms) == {"AAA": 1.0, "CCC": 3.0} and terms.get("BBB") is None and "BBB" not in terms
