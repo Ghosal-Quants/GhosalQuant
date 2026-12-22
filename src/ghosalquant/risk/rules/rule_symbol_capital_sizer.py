@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 from ...core import metadata_keys
 from ...core.types import SignalType
 from ..sizing import sizing_capital
@@ -18,7 +20,7 @@ class SymbolCapitalFractionSizer(RiskRule):
         self,
         *,
         capital: float,
-        max_notional_fraction_by_symbol: dict[str, float] | None = None,
+        max_notional_fraction_by_symbol: Mapping[str, float] | None = None,
         default_max_notional_fraction: float | None = None,
         min_quantity: float = 0.0,
         scale_by_confidence: bool = True,
@@ -34,9 +36,12 @@ class SymbolCapitalFractionSizer(RiskRule):
         if default_max_notional_fraction is not None and default_max_notional_fraction <= 0.0:
             raise ValueError("default_max_notional_fraction must be > 0")
         self.capital = float(capital)
-        self.max_notional_fraction_by_symbol = {
-            str(symbol): float(fraction) for symbol, fraction in fractions.items()
-        }
+        # A mapping other than a dict, such as a universe's, is live: it is read at each order.
+        self.max_notional_fraction_by_symbol = (
+            {str(symbol): float(fraction) for symbol, fraction in fractions.items()}
+            if max_notional_fraction_by_symbol is None or isinstance(max_notional_fraction_by_symbol, dict)
+            else max_notional_fraction_by_symbol
+        )
         self.default_max_notional_fraction = default_max_notional_fraction
         self.min_quantity = float(min_quantity)
         self.scale_by_confidence = bool(scale_by_confidence)
